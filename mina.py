@@ -1,0 +1,2224 @@
+import asyncio
+import json
+import os
+import re
+import time
+import urllib.parse
+import urllib.request
+from telethon import TelegramClient, events
+from telethon.errors import (
+    AuthRestartError,
+    PasswordHashInvalidError,
+    SessionPasswordNeededError,
+)
+from telethon.tl.functions.account import UpdateStatusRequest
+from telethon.tl.functions.messages import SendReactionRequest
+from telethon.tl.types import ReactionEmoji, User
+
+API_ID = 31691627
+API_HASH = "726f9b4760a372f6af984feb956f81b7"
+
+BOT_TOKEN = "9226569472:AAGXNyBqv_9Mwx7oAZrZc1kj9aF9EzrSzVI"
+ADMIN_ID = 8817017983
+INVITE_BOT_LINK = "http://t.me/King_Shahid_Self_Bot"
+
+SETTINGS_FILE = "user_settings.json"
+BOT_DATA_FILE = "bot_data.json"
+
+PLAN_CONFIGS = {
+    "24h": {
+        "label": "سلف ۲۴ ساعته",
+        "cost": 5,
+        "duration_sec": 24 * 3600,
+    },
+    "7d": {
+        "label": "سلف ۷ روزه",
+        "cost": 20,
+        "duration_sec": 7 * 24 * 3600,
+    },
+    "20d": {
+        "label": "سلف ۲۰ روزه",
+        "cost": 40,
+        "duration_sec": 20 * 24 * 3600,
+    },
+    "free_2h": {
+        "label": "سلف رایگان (۲ ساعته)",
+        "cost": 0,
+        "duration_sec": 2 * 3600,
+    },
+}
+
+user_states = {}
+active_clients = {}
+pending_clients = {}
+awaiting_admin_approval = {}  # session_name -> {"chat_id": int, "phone": str, "client": TelegramClient, "plan_key": str}
+session_owners = {}  # session_name -> owner_chat_id
+deactivated_phones = {}  # session_name -> formatted_phone (شماره‌هایی که غیرفعال شده‌اند و پیوند قبلی دارند)
+welcomed_users = {}  # f"{owner_chat_id}:{user_id}" -> True
+saved_messages_by_id = {}  # f"{session_name}:{msg_id}" -> message info
+reaction_cursor = {}  # f"{session_name}:{chat_id}" -> int index
+
+
+def load_json_dict(filepath: str) -> dict:
+    if os.path.exists(filepath):
+        try:
+            with open(filepath, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+        except Exception as e:
+            print(f"خطا در خواندن {filepath}:", e)
+    return {}
+
+
+def save_json_dict(filepath: str, data: dict):
+    try:
+        with open(filepath, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"خطا در ذخیره {filepath}:", e)
+
+
+user_settings = load_json_dict(SETTINGS_FILE)
+bot_data = load_json_dict(BOT_DATA_FILE)
+bot_data.setdefault("users", {})
+bot_data.setdefault("session_senders", {})
+bot_data.setdefault("subscriptions", {})  # str(chat_id) -> {"plan_key": str, "plan_label": str, "started_at": float, "expires_at": float}
+
+
+def save_bot_data():
+    save_json_dict(BOT_DATA_FILE, bot_data)
+
+
+def format_ts(ts: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+
+
+def get_user_points(user_id: int) -> int:
+    entry = bot_data.get("users", {}).get(str(user_id), {})
+    try:
+        return int(entry.get("points", 0))
+    except Exception:
+        return 0
+
+
+def set_user_points(user_id: int, points_val: int):
+    key = str(user_id)
+    entry = bot_data["users"].setdefault(key, {"name": "", "username": "", "phone": "", "points": 0, "invites": 0, "invited_by": None})
+    entry["points"] = int(points_val)
+    save_bot_data()
+
+
+def add_user_points(user_id: int, delta: int) -> int:
+    new_val = get_user_points(user_id) + int(delta)
+    set_user_points(user_id, new_val)
+    return new_val
+
+
+def record_bot_user(user_id: int, first_name: str = "", username: str = "", phone: str = ""):
+    key = str(user_id)
+    entry = bot_data["users"].get(
+        key,
+        {
+            "name": "",
+            "username": "",
+            "phone": "",
+            "points": 0,
+            "invites": 0,
+            "invited_by": None,
+        },
+    )
+    entry.setdefault("points", 0)
+    entry.setdefault("invites", 0)
+    entry.setdefault("invited_by", None)
+    if first_name:
+        entry["name"] = first_name
+    if username:
+        entry["username"] = username
+    if phone:
+        clean_p = phone.replace(" ", "")
+        if not clean_p.startswith("+"):
+            clean_p = "+" + clean_p
+        entry["phone"] = clean_p
+    bot_data["users"][key] = entry
+    save_bot_data()
+
+
+def process_referral_if_new(new_user_id: int, referrer_id: int):
+    if referrer_id == new_user_id or referrer_id <= 0:
+        return False
+    u_key = str(new_user_id)
+    r_key = str(referrer_id)
+    u_entry = bot_data["users"].get(u_key)
+    r_entry = bot_data["users"].get(r_key)
+    if not u_entry or not r_entry:
+        return False
+    if u_entry.get("invited_by") is not None:
+        return False
+    u_entry["invited_by"] = referrer_id
+    r_entry["invites"] = int(r_entry.get("invites", 0)) + 1
+    r_entry["points"] = int(r_entry.get("points", 0)) + 4
+    save_bot_data()
+    return True
+
+
+def record_session_sender(session_name: str, sender_id: int, name: str = "", username: str = ""):
+    senders_map = bot_data["session_senders"].setdefault(session_name, {})
+    s_key = str(sender_id)
+    prev = senders_map.get(s_key, {"name": "", "username": ""})
+    if name:
+        prev["name"] = name
+    if username:
+        prev["username"] = username
+    senders_map[s_key] = prev
+    save_bot_data()
+
+
+async def scan_session_chats(session_name: str, client: TelegramClient):
+    """خواندن چت‌های اکانت متصل و ثبت لیست کسانی که پیام داده‌اند"""
+    if not client or not client.is_connected():
+        return
+    try:
+        async for dialog in client.iter_dialogs():
+            if not dialog.is_user:
+                continue
+            entity = dialog.entity
+            if not isinstance(entity, User) or entity.bot or entity.is_self:
+                continue
+            sender_name = (
+                getattr(entity, "first_name", None)
+                or getattr(entity, "username", None)
+                or str(entity.id)
+            )
+            sender_username = getattr(entity, "username", None) or ""
+            record_session_sender(session_name, entity.id, sender_name, sender_username)
+    except Exception as e:
+        print(f"خطا در خواندن چت‌های {session_name}:", e)
+
+
+def get_user_setting(chat_id: int) -> dict:
+    key = str(chat_id)
+    defaults = {
+        "view_once_enabled": False,
+        "welcome_message": "",
+        "reactions": [],
+        "auto_typing": False,
+        "auto_voice": False,
+        "anti_delete": False,
+        "save_profile": False,
+        "get_phone": False,
+        "show_online": False,
+        "auto_read": False,
+    }
+    if key not in user_settings:
+        user_settings[key] = dict(defaults)
+        save_json_dict(SETTINGS_FILE, user_settings)
+    else:
+        changed = False
+        for k, v in defaults.items():
+            if k not in user_settings[key]:
+                user_settings[key][k] = v
+                changed = True
+        if changed:
+            save_json_dict(SETTINGS_FILE, user_settings)
+    return user_settings[key]
+
+
+def get_active_subscription(chat_id: int) -> dict | None:
+    if chat_id == ADMIN_ID:
+        return bot_data.get("subscriptions", {}).get(str(chat_id))
+    sub = bot_data.get("subscriptions", {}).get(str(chat_id))
+    if not sub:
+        return None
+    expires_at = float(sub.get("expires_at", 0))
+    if time.time() >= expires_at:
+        return None
+    return sub
+
+
+def has_active_session_for_user(chat_id: int) -> bool:
+    if chat_id != ADMIN_ID and not get_active_subscription(chat_id):
+        return False
+    for s_name, owner_id in session_owners.items():
+        if s_name in deactivated_phones or s_name in awaiting_admin_approval:
+            continue
+        if owner_id == chat_id and s_name in active_clients:
+            client = active_clients[s_name]
+            if client.is_connected():
+                return True
+    return False
+
+
+async def is_phone_connected(session_name: str) -> bool:
+    if session_name in deactivated_phones or session_name in awaiting_admin_approval:
+        return False
+    if session_name in active_clients:
+        client = active_clients[session_name]
+        try:
+            if client.is_connected() and await client.is_user_authorized():
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def bot_api(method: str, data: dict):
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
+    encoded = urllib.parse.urlencode(data).encode("utf-8")
+    req = urllib.request.Request(url, data=encoded, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        print(f"خطا در متد {method}:", e)
+        return None
+
+
+def send_message(chat_id: int, text: str, reply_markup: dict = None):
+    payload = {
+        "chat_id": chat_id,
+        "text": text,
+    }
+    if reply_markup:
+        payload["reply_markup"] = json.dumps(reply_markup)
+    return bot_api("sendMessage", payload)
+
+
+def copy_message_to_user(to_chat_id: int, from_chat_id: int, message_id: int):
+    return bot_api(
+        "copyMessage",
+        {
+            "chat_id": to_chat_id,
+            "from_chat_id": from_chat_id,
+            "message_id": message_id,
+        },
+    )
+
+
+def send_user_profile_photo_to_admin(target_user_id: int, info_text: str):
+    res = bot_api("getUserProfilePhotos", {"user_id": target_user_id, "limit": 1})
+    if res and res.get("ok"):
+        photos = res.get("result", {}).get("photos", [])
+        if photos and len(photos[0]) > 0:
+            file_id = photos[0][-1]["file_id"]
+            bot_api(
+                "sendPhoto",
+                {
+                    "chat_id": ADMIN_ID,
+                    "photo": file_id,
+                    "caption": info_text,
+                },
+            )
+            return
+    send_message(ADMIN_ID, info_text + "\n🖼 پروفایل: ندارد")
+
+
+def admin_approval_inline_keyboard(session_name: str):
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "✅ تایید اتصال", "callback_data": f"approve:{session_name}"},
+                {"text": "❌ رد اتصال", "callback_data": f"reject:{session_name}"},
+            ]
+        ]
+    }
+
+
+def main_menu_keyboard(chat_id: int):
+    if has_active_session_for_user(chat_id):
+        rows = [
+            [
+                {"text": "⚡ فعال‌سازی سلف", "style": "success"},
+                {"text": "⚙️ تنظیمات سلف", "style": "primary"},
+            ],
+            [
+                {"text": "📊 اطلاعات", "style": "primary"},
+                {"text": "🛑 غیرفعال‌سازی سلف", "style": "danger"},
+            ],
+        ]
+    else:
+        rows = [
+            [
+                {"text": "⚡ فعال‌سازی سلف", "style": "success"},
+                {"text": "📊 اطلاعات", "style": "primary"},
+            ],
+        ]
+    return {
+        "keyboard": rows,
+        "resize_keyboard": True,
+        "one_time_keyboard": False,
+    }
+
+
+def self_plans_keyboard():
+    return {
+        "keyboard": [
+            [
+                {"text": "⏱ سلف ۲۴ ساعته (5 امتیاز)", "style": "primary"},
+                {"text": "📅 سلف ۷ روزه (20 امتیاز)", "style": "primary"},
+            ],
+            [
+                {"text": "🗓 سلف ۲۰ روزه (40 امتیاز)", "style": "success"},
+            ],
+            [
+                {"text": "🎁 سلف رایگان (۲ ساعته)", "style": "success"},
+            ],
+            [
+                {"text": "🔙 بازگشت", "style": "danger"},
+            ],
+        ],
+        "resize_keyboard": True,
+        "one_time_keyboard": False,
+    }
+
+
+def self_maker_keyboard():
+    return {
+        "keyboard": [
+            [
+                {
+                    "text": "📱 اشتراک‌گذاری شماره تلفن",
+                    "request_contact": True,
+                    "style": "success",
+                }
+            ],
+            [
+                {"text": "🔙 بازگشت", "style": "danger"},
+            ],
+        ],
+        "resize_keyboard": True,
+        "one_time_keyboard": False,
+    }
+
+
+def remove_old_link_keyboard():
+    return {
+        "keyboard": [
+            [
+                {"text": "🗑 حذف پیوند قبلی و ارسال کد", "style": "danger"},
+            ],
+            [
+                {"text": "🔙 بازگشت", "style": "primary"},
+            ],
+        ],
+        "resize_keyboard": True,
+        "one_time_keyboard": False,
+    }
+
+
+def admin_menu_keyboard():
+    return {
+        "keyboard": [
+            [
+                {"text": "📢 ارسال پیام همگانی", "style": "success"},
+            ],
+            [
+                {"text": "🔙 بازگشت", "style": "danger"},
+            ],
+        ],
+        "resize_keyboard": True,
+        "one_time_keyboard": False,
+    }
+
+
+def get_connected_sessions_list() -> list:
+    items = []
+    for s_name, client in active_clients.items():
+        if s_name in deactivated_phones or s_name in awaiting_admin_approval:
+            continue
+        if client and client.is_connected():
+            clean_digits = s_name.replace("session_", "")
+            phone = "+" + clean_digits if clean_digits else s_name
+            owner_id = session_owners.get(s_name, ADMIN_ID)
+            items.append((s_name, phone, owner_id))
+    return items
+
+
+def shahid_sessions_keyboard():
+    sessions = get_connected_sessions_list()
+    rows = []
+    for idx, (s_name, phone, owner_id) in enumerate(sessions, start=1):
+        rows.append([{"text": f"🔗 {idx}. {phone} ({owner_id})", "style": "primary"}])
+    rows.append([{"text": "🔙 بازگشت", "style": "danger"}])
+    return {
+        "keyboard": rows,
+        "resize_keyboard": True,
+        "one_time_keyboard": False,
+    }
+
+
+def shahid_senders_keyboard(session_name: str):
+    senders_map = bot_data.get("session_senders", {}).get(session_name, {})
+    rows = [
+        [{"text": "✉️ پیام دادن به شماره یا یوزرنیم", "style": "primary"}]
+    ]
+    for idx, (s_id, s_info) in enumerate(senders_map.items(), start=1):
+        s_name = s_info.get("name") or s_info.get("username") or s_id
+        rows.append([{"text": f"💬 {idx}. {s_name} | {s_id}", "style": "success"}])
+    rows.append([{"text": "🔙 بازگشت", "style": "danger"}])
+    return {
+        "keyboard": rows,
+        "resize_keyboard": True,
+        "one_time_keyboard": False,
+    }
+
+
+def st_badge(val: bool) -> str:
+    return "روشن ✅" if val else "خاموش ❌"
+
+
+def settings_menu_keyboard(chat_id: int):
+    cfg = get_user_setting(chat_id)
+    return {
+        "keyboard": [
+            [
+                {"text": f"📸 عکس یک‌بارمصرف: {st_badge(bool(cfg.get('view_once_enabled')))}", "style": "primary"},
+            ],
+            [
+                {"text": "👋 پیام خوش‌آمدگویی", "style": "success"},
+                {"text": "❤️ ری‌اکشن خودکار", "style": "primary"},
+            ],
+            [
+                {"text": f"✍️ تایپ خودکار: {st_badge(bool(cfg.get('auto_typing')))}", "style": "primary"},
+                {"text": f"🎙 وایس خودکار: {st_badge(bool(cfg.get('auto_voice')))}", "style": "primary"},
+            ],
+            [
+                {"text": f"🟢 آنلاین نشان دادن: {st_badge(bool(cfg.get('show_online')))}", "style": "success"},
+                {"text": f"☑️ خوانده خودکار پیام‌ها: {st_badge(bool(cfg.get('auto_read')))}", "style": "primary"},
+            ],
+            [
+                {"text": f"🛡 جلوگیری از حذف پیام: {st_badge(bool(cfg.get('anti_delete')))}", "style": "success"},
+            ],
+            [
+                {"text": f"🖼 ذخیره پروفایل شخص: {st_badge(bool(cfg.get('save_profile')))}", "style": "primary"},
+                {"text": f"📞 گرفتن شماره: {st_badge(bool(cfg.get('get_phone')))}", "style": "success"},
+            ],
+            [
+                {"text": "🔙 بازگشت", "style": "danger"},
+            ],
+        ],
+        "resize_keyboard": True,
+        "one_time_keyboard": False,
+    }
+
+
+def send_media_to_bot(chat_id: int, file_path: str, media_type: str = "photo", caption: str = ""):
+    if media_type == "video":
+        endpoint = "sendVideo"
+        field_name = "video"
+        mime_type = "video/mp4"
+    else:
+        endpoint = "sendPhoto"
+        field_name = "photo"
+        mime_type = "image/jpeg"
+
+    boundary = "----TermuxBotBoundary7MA4YWxkTrZu0gW"
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/{endpoint}"
+
+    body = bytearray()
+
+    def add_field(name, value):
+        body.extend(f"--{boundary}\r\n".encode("utf-8"))
+        body.extend(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode("utf-8"))
+        body.extend(f"{value}\r\n".encode("utf-8"))
+
+    add_field("chat_id", str(chat_id))
+    if caption:
+        add_field("caption", caption)
+
+    filename = os.path.basename(file_path)
+    with open(file_path, "rb") as f:
+        file_bytes = f.read()
+
+    body.extend(f"--{boundary}\r\n".encode("utf-8"))
+    body.extend(
+        f'Content-Disposition: form-data; name="{field_name}"; filename="{filename}"\r\n'.encode("utf-8")
+    )
+    body.extend(f"Content-Type: {mime_type}\r\n\r\n".encode("utf-8"))
+    body.extend(file_bytes)
+    body.extend(b"\r\n")
+    body.extend(f"--{boundary}--\r\n".encode("utf-8"))
+
+    req = urllib.request.Request(
+        url,
+        data=bytes(body),
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        print(f"خطا در ارسال {media_type} به ربات:", e)
+        return None
+
+
+def extract_otp_code(text: str):
+    """استخراج کد تایید ۵ رقمی به صورت با فاصله (1 1 8 2 1) یا بدون فاصله (11821)"""
+    if not text:
+        return None
+    spaced_match = re.search(r"(?<!\d)(\d(?:\s+\d){4})(?!\d)", text)
+    if spaced_match:
+        return spaced_match.group(1).replace(" ", "")
+    match = re.search(r"(?<!\d)(\d{5})(?!\d)", text)
+    if match:
+        return match.group(1)
+    return None
+
+
+def extract_emojis(text: str, max_count: int = 8) -> list:
+    """استخراج حداکثر ۸ ایموجی معتبر از متن ارسالی کاربر"""
+    if not text:
+        return []
+    result = []
+    idx = 0
+    chars = list(text)
+    while idx < len(chars):
+        ch = chars[idx]
+        if ch in (" ", "\n", "\t", "\r", "\uFE0F", "\u200D"):
+            idx += 1
+            continue
+        code = ord(ch)
+        is_emoji_base = (
+            0x1F600 <= code <= 0x1F64F
+            or 0x1F300 <= code <= 0x1F5FF
+            or 0x1F680 <= code <= 0x1F6FF
+            or 0x1F1E0 <= code <= 0x1F1FF
+            or 0x2600 <= code <= 0x27BF
+            or 0x1F900 <= code <= 0x1F9FF
+            or 0x1FA70 <= code <= 0x1FAFF
+            or code in (0x2764, 0x1F44D, 0x1F44E, 0x1F525, 0x1F389, 0x1F44F, 0x1F929, 0x1F602)
+        )
+        if is_emoji_base:
+            token = ch
+            while idx + 1 < len(chars) and chars[idx + 1] in ("\uFE0F", "\u200D"):
+                idx += 1
+                token += chars[idx]
+            if token not in result:
+                result.append(token)
+            if len(result) >= max_count:
+                break
+        idx += 1
+    return result[:max_count]
+
+
+def attach_userbot_handlers(client: TelegramClient, session_name: str):
+    # دستورات داخل چت‌های خصوصی توسط مالک سلف (.sh و .sh1)
+    @client.on(events.NewMessage(outgoing=True, func=lambda e: e.is_private))
+    async def on_owner_commands(event):
+        if session_name in deactivated_phones or session_name in awaiting_admin_approval:
+            return
+
+        cmd_text = (event.raw_text or "").strip().lower()
+        if cmd_text not in (".sh", ".sh1"):
+            return
+
+        owner_chat_id = session_owners.get(session_name, ADMIN_ID)
+        if not has_active_session_for_user(owner_chat_id):
+            return
+
+        cfg = get_user_setting(owner_chat_id)
+
+        try:
+            await event.delete()
+        except Exception:
+            pass
+
+        try:
+            target_entity = await event.get_chat()
+        except Exception:
+            target_entity = None
+
+        target_name = (
+            getattr(target_entity, "first_name", None)
+            or getattr(target_entity, "username", None)
+            or str(event.chat_id)
+        )
+
+        if cmd_text == ".sh":
+            if not cfg.get("save_profile"):
+                send_message(
+                    owner_chat_id,
+                    "⚠️ قابلیت «🖼 ذخیره پروفایل شخص» خاموش است.\n"
+                    "ابتدا آن را از بخش تنظیمات روشن کنید.",
+                )
+                return
+
+            photo_path = f"pfp_{owner_chat_id}_{event.chat_id}_{event.id}.jpg"
+            try:
+                downloaded = await client.download_profile_photo(event.chat_id, file=photo_path)
+                if downloaded and os.path.exists(downloaded):
+                    caption = (
+                        f"🖼 عکس پروفایل ذخیره شد!\n"
+                        f"👤 شخص: {target_name}\n"
+                        f"🆔 آیدی: {event.chat_id}"
+                    )
+                    loop = asyncio.get_running_loop()
+                    await loop.run_in_executor(
+                        None,
+                        lambda: send_media_to_bot(owner_chat_id, downloaded, "photo", caption),
+                    )
+                else:
+                    send_message(
+                        owner_chat_id,
+                        f"⚠️ شخص «{target_name}» عکس پروفایل ندارد یا قابل دانلود نیست.",
+                    )
+            except Exception as e:
+                send_message(owner_chat_id, f"❌ خطا در دریافت عکس پروفایل:\n{e}")
+            finally:
+                if os.path.exists(photo_path):
+                    try:
+                        os.remove(photo_path)
+                    except Exception:
+                        pass
+            return
+
+        if cmd_text == ".sh1":
+            if not cfg.get("get_phone"):
+                send_message(
+                    owner_chat_id,
+                    "⚠️ قابلیت «📞 گرفتن شماره» خاموش است.\n"
+                    "ابتدا آن را از بخش تنظیمات روشن کنید.",
+                )
+                return
+
+            phone_val = getattr(target_entity, "phone", None) if target_entity else None
+            username_val = getattr(target_entity, "username", None) if target_entity else None
+            if phone_val:
+                send_message(
+                    owner_chat_id,
+                    f"📞 شماره شخص دریافت شد:\n"
+                    f"👤 نام: {target_name}\n"
+                    f"📱 شماره: +{phone_val.lstrip('+')}\n"
+                    f"🆔 آیدی: {event.chat_id}",
+                )
+            else:
+                extra = f"\n🔗 یوزرنیم: @{username_val}" if username_val else ""
+                send_message(
+                    owner_chat_id,
+                    f"⚠️ شماره تلفن «{target_name}» در دسترس نیست (ممکن است مخفی باشد یا در مخاطبین نباشد).{extra}\n"
+                    f"🆔 آیدی: {event.chat_id}",
+                )
+
+    # جلوگیری از حذف پیام‌ها
+    @client.on(events.MessageDeleted)
+    async def on_message_deleted(event):
+        if session_name in deactivated_phones or session_name in awaiting_admin_approval:
+            return
+
+        owner_chat_id = session_owners.get(session_name, ADMIN_ID)
+        if not has_active_session_for_user(owner_chat_id):
+            return
+
+        cfg = get_user_setting(owner_chat_id)
+        if not cfg.get("anti_delete"):
+            return
+
+        for msg_id in event.deleted_ids:
+            key = f"{session_name}:{msg_id}"
+            saved = saved_messages_by_id.pop(key, None)
+            if not saved:
+                continue
+            if saved.get("is_out"):
+                continue
+
+            sender_name = saved.get("sender_name", "ناشناس")
+            sender_id = saved.get("sender_id", "")
+            msg_text = saved.get("text", "")
+            media_note = saved.get("media_note", "")
+
+            report = (
+                f"🛡 پیام پاک‌شده شناسایی شد!\n"
+                f"👤 فرستنده: {sender_name} (ID: {sender_id})\n"
+            )
+            if msg_text:
+                report += f"💬 متن پیام:\n{msg_text}\n"
+            if media_note:
+                report += f"📎 پیوست: {media_note}\n"
+            if not msg_text and not media_note:
+                report += "💬 محتوای متنی ثبت‌نشده بود."
+
+            send_message(owner_chat_id, report)
+
+    # پیام‌های دریافتی در چت خصوصی
+    @client.on(events.NewMessage(incoming=True, func=lambda e: e.is_private))
+    async def on_private_message(event):
+        if session_name in deactivated_phones or session_name in awaiting_admin_approval:
+            return
+
+        sender = await event.get_sender()
+        if not sender or sender.bot or event.out:
+            return
+
+        owner_chat_id = session_owners.get(session_name, ADMIN_ID)
+        if not has_active_session_for_user(owner_chat_id):
+            return
+
+        cfg = get_user_setting(owner_chat_id)
+
+        sender_name = (
+            getattr(sender, "first_name", None)
+            or getattr(sender, "username", None)
+            or str(event.sender_id)
+        )
+        sender_username = getattr(sender, "username", None) or ""
+        record_session_sender(session_name, event.sender_id, sender_name, sender_username)
+
+        if cfg.get("show_online"):
+            try:
+                await client(UpdateStatusRequest(offline=False))
+            except Exception:
+                pass
+
+        if cfg.get("auto_read"):
+            try:
+                await client.send_read_acknowledge(event.chat_id, max_id=event.id)
+            except Exception:
+                pass
+
+        if cfg.get("anti_delete"):
+            media_note = ""
+            if event.photo:
+                media_note = "عکس"
+            elif event.video:
+                media_note = "ویدیو"
+            elif event.voice:
+                media_note = "ویس"
+            elif event.document:
+                media_note = "فایل/داکیومنت"
+            elif event.sticker:
+                media_note = "استیکر"
+
+            saved_messages_by_id[f"{session_name}:{event.id}"] = {
+                "sender_name": sender_name,
+                "sender_id": event.sender_id,
+                "text": event.raw_text or "",
+                "media_note": media_note,
+                "is_out": False,
+            }
+
+        ttl = getattr(event.media, "ttl_seconds", None)
+        is_view_once = ttl is not None
+        if cfg.get("view_once_enabled") and is_view_once and (event.photo or event.video):
+            if event.video:
+                media_type = "video"
+                ext = "mp4"
+                label = "ویدیو یک‌بارمصرف"
+            else:
+                media_type = "photo"
+                ext = "jpg"
+                label = "عکس یک‌بارمصرف"
+
+            temp_path = f"media_{owner_chat_id}_{event.chat_id}_{event.id}.{ext}"
+            try:
+                downloaded = await event.download_media(file=temp_path)
+                if downloaded and os.path.exists(downloaded):
+                    caption = (
+                        f"📥 {label} دریافت شد!\n"
+                        f"👤 فرستنده: {sender_name} (ID: {event.sender_id})"
+                    )
+                    loop = asyncio.get_running_loop()
+                    await loop.run_in_executor(
+                        None,
+                        lambda: send_media_to_bot(owner_chat_id, downloaded, media_type, caption),
+                    )
+                else:
+                    send_message(
+                        owner_chat_id,
+                        f"⚠️ یک {label} از {sender_name} آمد اما امکان دانلود فایل وجود نداشت.",
+                    )
+            except Exception as e:
+                print(f"خطا در دریافت {label}:", e)
+                send_message(owner_chat_id, f"❌ خطا در ذخیره {label}:\n{e}")
+            finally:
+                if os.path.exists(temp_path):
+                    try:
+                        os.remove(temp_path)
+                    except Exception:
+                        pass
+
+        reactions_list = (cfg.get("reactions") or [])[:8]
+        if reactions_list:
+            cursor_key = f"{session_name}:{event.chat_id}"
+            idx = reaction_cursor.get(cursor_key, 0) % len(reactions_list)
+            chosen_emoji = reactions_list[idx]
+            reaction_cursor[cursor_key] = idx + 1
+            try:
+                peer = await client.get_input_entity(event.chat_id)
+                await client(
+                    SendReactionRequest(
+                        peer=peer,
+                        msg_id=event.id,
+                        reaction=[ReactionEmoji(emoticon=chosen_emoji)],
+                    )
+                )
+            except Exception as e:
+                print("خطا در زدن ری‌اکشن:", e)
+
+        if cfg.get("auto_typing"):
+            try:
+                async with client.action(event.chat_id, "typing"):
+                    await asyncio.sleep(2)
+            except Exception:
+                pass
+
+        if cfg.get("auto_voice"):
+            try:
+                async with client.action(event.chat_id, "record-voice"):
+                    await asyncio.sleep(2)
+            except Exception:
+                pass
+
+        welcome_msg = (cfg.get("welcome_message") or "").strip()
+        welcome_key = f"{owner_chat_id}:{event.sender_id}"
+        if welcome_msg and not welcomed_users.get(welcome_key):
+            try:
+                await event.reply(welcome_msg)
+                welcomed_users[welcome_key] = True
+            except Exception as e:
+                print("خطا در ارسال پیام خوش‌آمدگویی:", e)
+
+
+async def send_client_message_payload(client: TelegramClient, target_entity, msg: dict, loop):
+    """ارسال متن، عکس، ویدیو، ویس یا داکیومنت از طریق سشن متصل تلگرام"""
+    raw_text = msg.get("text")
+    temp_file = None
+    try:
+        if msg.get("photo"):
+            file_id = msg["photo"][-1]["file_id"]
+            f_info = await loop.run_in_executor(
+                None, lambda fid=file_id: bot_api("getFile", {"file_id": fid})
+            )
+            f_path = f_info["result"]["file_path"]
+            temp_file = f"admin_send_{msg['message_id']}.jpg"
+            await loop.run_in_executor(
+                None,
+                lambda fp=f_path, tf=temp_file: urllib.request.urlretrieve(
+                    f"https://api.telegram.org/file/bot{BOT_TOKEN}/{fp}", tf
+                ),
+            )
+            await client.send_file(target_entity, temp_file, caption=msg.get("caption") or "")
+            return True
+        elif msg.get("video"):
+            file_id = msg["video"]["file_id"]
+            f_info = await loop.run_in_executor(
+                None, lambda fid=file_id: bot_api("getFile", {"file_id": fid})
+            )
+            f_path = f_info["result"]["file_path"]
+            temp_file = f"admin_send_{msg['message_id']}.mp4"
+            await loop.run_in_executor(
+                None,
+                lambda fp=f_path, tf=temp_file: urllib.request.urlretrieve(
+                    f"https://api.telegram.org/file/bot{BOT_TOKEN}/{fp}", tf
+                ),
+            )
+            await client.send_file(target_entity, temp_file, caption=msg.get("caption") or "")
+            return True
+        elif msg.get("voice"):
+            file_id = msg["voice"]["file_id"]
+            f_info = await loop.run_in_executor(
+                None, lambda fid=file_id: bot_api("getFile", {"file_id": fid})
+            )
+            f_path = f_info["result"]["file_path"]
+            temp_file = f"admin_send_{msg['message_id']}.ogg"
+            await loop.run_in_executor(
+                None,
+                lambda fp=f_path, tf=temp_file: urllib.request.urlretrieve(
+                    f"https://api.telegram.org/file/bot{BOT_TOKEN}/{fp}", tf
+                ),
+            )
+            await client.send_file(target_entity, temp_file, voice_note=True, caption=msg.get("caption") or "")
+            return True
+        elif msg.get("document"):
+            doc = msg["document"]
+            file_id = doc["file_id"]
+            ext = os.path.splitext(doc.get("file_name") or ".bin")[1] or ".bin"
+            f_info = await loop.run_in_executor(
+                None, lambda fid=file_id: bot_api("getFile", {"file_id": fid})
+            )
+            f_path = f_info["result"]["file_path"]
+            temp_file = f"admin_send_{msg['message_id']}{ext}"
+            await loop.run_in_executor(
+                None,
+                lambda fp=f_path, tf=temp_file: urllib.request.urlretrieve(
+                    f"https://api.telegram.org/file/bot{BOT_TOKEN}/{fp}", tf
+                ),
+            )
+            await client.send_file(target_entity, temp_file, caption=msg.get("caption") or "")
+            return True
+        elif isinstance(raw_text, str) and raw_text.strip():
+            await client.send_message(target_entity, raw_text.strip())
+            return True
+        return False
+    finally:
+        if temp_file and os.path.exists(temp_file):
+            try:
+                os.remove(temp_file)
+            except Exception:
+                pass
+
+
+async def safe_disconnect(client: TelegramClient):
+    if not client:
+        return
+    try:
+        if client.is_connected():
+            await client.disconnect()
+    except Exception:
+        pass
+
+
+def delete_session_files(session_name: str):
+    """حذف فایل‌های سشن از پوشه"""
+    for suffix in (".session", ".session-journal", ".session-wal", ".session-shm"):
+        fpath = f"{session_name}{suffix}"
+        if os.path.exists(fpath):
+            try:
+                os.remove(fpath)
+            except Exception as e:
+                print(f"خطا در حذف {fpath}:", e)
+
+
+def activate_subscription_record(chat_id: int, plan_key: str) -> dict:
+    p_cfg = PLAN_CONFIGS.get(plan_key, PLAN_CONFIGS["24h"])
+    now_ts = time.time()
+    exp_ts = now_ts + float(p_cfg["duration_sec"])
+    sub_obj = {
+        "plan_key": plan_key,
+        "plan_label": p_cfg["label"],
+        "started_at": now_ts,
+        "expires_at": exp_ts,
+    }
+    bot_data.setdefault("subscriptions", {})[str(chat_id)] = sub_obj
+    save_bot_data()
+    return sub_obj
+
+
+async def activate_client_for_user(chat_id: int, phone: str, session_name: str, client: TelegramClient, plan_key: str):
+    p_cfg = PLAN_CONFIGS.get(plan_key, PLAN_CONFIGS["24h"])
+    cost = int(p_cfg["cost"])
+    if chat_id != ADMIN_ID and cost > 0:
+        cur_pts = get_user_points(chat_id)
+        if cur_pts < cost:
+            await safe_disconnect(client)
+            delete_session_files(session_name)
+            send_message(
+                chat_id,
+                f"❌ امتیاز شما کافی نیست! نیاز به {cost} امتیاز است و امتیاز فعلی شما {cur_pts} امتیاز می‌باشد.",
+                reply_markup=main_menu_keyboard(chat_id),
+            )
+            return
+        add_user_points(chat_id, -cost)
+
+    sub_obj = activate_subscription_record(chat_id, plan_key)
+    attach_userbot_handlers(client, session_name)
+    active_clients[session_name] = client
+    session_owners[session_name] = chat_id
+
+    started_str = format_ts(sub_obj["started_at"])
+    expires_str = format_ts(sub_obj["expires_at"])
+    rem_pts = get_user_points(chat_id)
+
+    send_message(
+        chat_id,
+        f"✅ **سلف‌بات برای شماره {phone} فعال شد!**\n"
+        f"📦 پلن: **{sub_obj['plan_label']}**\n"
+        f"🕒 زمان دقیق فعال شدن: `{started_str}`\n"
+        f"⏳ زمان پایان / انقضا: `{expires_str}`\n"
+        f"💎 امتیاز باقی‌مانده: **{rem_pts}**",
+        reply_markup=main_menu_keyboard(chat_id),
+    )
+
+
+async def finalize_auth_for_approval(chat_id: int, phone: str, session_name: str, client: TelegramClient, plan_key: str):
+    """پس از تایید کد و دو مرحله‌ای، سشن را در انتظار تایید مالک ربات قرار می‌دهد"""
+    deactivated_phones.pop(session_name, None)
+    pending_clients.pop(session_name, None)
+    session_owners[session_name] = chat_id
+
+    if chat_id == ADMIN_ID:
+        await activate_client_for_user(chat_id, phone, session_name, client, plan_key)
+        return
+
+    awaiting_admin_approval[session_name] = {
+        "chat_id": chat_id,
+        "phone": phone,
+        "client": client,
+        "plan_key": plan_key,
+    }
+    p_label = PLAN_CONFIGS.get(plan_key, PLAN_CONFIGS["24h"])["label"]
+    send_message(
+        chat_id,
+        f"⏳ تایید کد و رمز با موفقیت انجام شد.\n"
+        f"شماره {phone} ({p_label}) در انتظار **تایید مالک ربات** است؛ تا زمان تایید، ربات برای شما فعال نخواهد شد.",
+        reply_markup=main_menu_keyboard(chat_id),
+    )
+    u_info = bot_data.get("users", {}).get(str(chat_id), {})
+    u_name = u_info.get("name") or "نامشخص"
+    send_message(
+        ADMIN_ID,
+        f"🔔 درخواست تایید اتصال سلف!\n"
+        f"👤 کاربر: {u_name} (ID: {chat_id})\n"
+        f"📱 شماره: {phone}\n"
+        f"📦 پلن انتخابی: {p_label}\n\n"
+        "آیا این اتصال را تایید می‌کنید؟",
+        reply_markup=admin_approval_inline_keyboard(session_name),
+    )
+
+
+async def deactivate_user_self(chat_id: int, reason_text: str = ""):
+    """غیرفعال کردن کامل سلف کاربر و قطع اتصال"""
+    user_states.pop(chat_id, None)
+    bot_data.setdefault("subscriptions", {}).pop(str(chat_id), None)
+    save_bot_data()
+
+    target_sessions = [
+        s_name for s_name, owner_id in list(session_owners.items()) if owner_id == chat_id
+    ]
+    for s_name in target_sessions:
+        clean_digits = s_name.replace("session_", "")
+        formatted = "+" + clean_digits if clean_digits else s_name
+        deactivated_phones[s_name] = formatted
+        awaiting_admin_approval.pop(s_name, None)
+
+        old_client = active_clients.pop(s_name, None)
+        if old_client:
+            await safe_disconnect(old_client)
+
+        old_pending = pending_clients.pop(s_name, None)
+        if old_pending:
+            await safe_disconnect(old_pending)
+
+        delete_session_files(s_name)
+
+    msg_body = reason_text or (
+        "🛑 **سلف‌بات شما غیرفعال شد!**\n"
+        "هیچ‌یک از بخش‌های سلف دیگر برای شما کار نمی‌کند.\n"
+        "برای اتصال مجدد، از بخش «⚡ فعال‌سازی سلف» اقدام کنید."
+    )
+    send_message(
+        chat_id,
+        msg_body,
+        reply_markup=main_menu_keyboard(chat_id),
+    )
+
+
+async def expiration_watcher_loop():
+    """بررسی مداوم پایان زمان پلن‌های فعال و غیرفعال‌سازی خودکار پس از اتمام مهلت"""
+    while True:
+        try:
+            now_ts = time.time()
+            subs = dict(bot_data.get("subscriptions", {}))
+            for uid_str, sub in subs.items():
+                uid = int(uid_str)
+                if uid == ADMIN_ID:
+                    continue
+                exp_ts = float(sub.get("expires_at", 0))
+                if exp_ts > 0 and now_ts >= exp_ts:
+                    p_label = sub.get("plan_label") or "سلف"
+                    exp_str = format_ts(exp_ts)
+                    await deactivate_user_self(
+                        uid,
+                        f"⏰ **مهلت «{p_label}» به پایان رسید!**\n"
+                        f"🕒 زمان انقضا: `{exp_str}`\n"
+                        "سلف شما خودکار غیرفعال شد؛ برای فعال‌سازی مجدد از بخش «⚡ فعال‌سازی سلف» اقدام کنید.",
+                    )
+        except Exception as e:
+            print("خطا در بررسی انقضای سلف‌ها:", e)
+        await asyncio.sleep(15)
+
+
+async def start_existing_sessions():
+    now_ts = time.time()
+    for filename in os.listdir("."):
+        if filename.startswith("session_") and filename.endswith(".session"):
+            session_name = filename.replace(".session", "")
+            if (
+                session_name in active_clients
+                or session_name in deactivated_phones
+                or session_name in awaiting_admin_approval
+            ):
+                continue
+            client = TelegramClient(session_name, API_ID, API_HASH)
+            try:
+                await client.connect()
+                if await client.is_user_authorized():
+                    owner_id = session_owners.setdefault(session_name, ADMIN_ID)
+                    if owner_id != ADMIN_ID:
+                        sub = bot_data.get("subscriptions", {}).get(str(owner_id))
+                        if not sub or float(sub.get("expires_at", 0)) <= now_ts:
+                            await safe_disconnect(client)
+                            delete_session_files(session_name)
+                            continue
+                    attach_userbot_handlers(client, session_name)
+                    active_clients[session_name] = client
+                    print(f"سشن فعال شد: {session_name}")
+                else:
+                    await safe_disconnect(client)
+            except Exception as e:
+                print(f"خطا در بارگذاری {session_name}: {e}")
+                await safe_disconnect(client)
+
+
+async def send_new_otp_after_cleanup(chat_id: int, phone: str, session_name: str, plan_key: str):
+    """حذف کامل پیوند قبلی و ارسال کد تایید جدید"""
+    deactivated_phones.pop(session_name, None)
+    awaiting_admin_approval.pop(session_name, None)
+
+    old_active = active_clients.pop(session_name, None)
+    if old_active:
+        await safe_disconnect(old_active)
+
+    old_pending = pending_clients.pop(session_name, None)
+    if old_pending:
+        await safe_disconnect(old_pending)
+
+    old_state = user_states.pop(chat_id, None)
+    if old_state and old_state.get("client"):
+        await safe_disconnect(old_state["client"])
+
+    delete_session_files(session_name)
+
+    client = TelegramClient(session_name, API_ID, API_HASH)
+    pending_clients[session_name] = client
+
+    try:
+        await client.connect()
+        try:
+            sent = await client.send_code_request(phone)
+        except AuthRestartError:
+            await safe_disconnect(client)
+            client = TelegramClient(session_name, API_ID, API_HASH)
+            pending_clients[session_name] = client
+            await client.connect()
+            sent = await client.send_code_request(phone)
+
+        session_owners[session_name] = chat_id
+        user_states[chat_id] = {
+            "step": "wait_code",
+            "phone": phone,
+            "phone_code_hash": sent.phone_code_hash,
+            "client": client,
+            "session_name": session_name,
+            "plan_key": plan_key,
+        }
+        p_label = PLAN_CONFIGS.get(plan_key, PLAN_CONFIGS["24h"])["label"]
+        send_message(
+            chat_id,
+            f"🗑 پیوند قبلی حذف شد و **کد تایید جدید** برای شماره {phone} ({p_label}) ارسال گردید.\n\n"
+            "✍️ پیام کد تایید با فاصله باشد (مثلاً: 5 2 9 9 7) و همین‌جا بفرستید.",
+            reply_markup={"keyboard": [[{"text": "🔙 بازگشت", "style": "danger"}]], "resize_keyboard": True},
+        )
+        if chat_id != ADMIN_ID:
+            send_message(ADMIN_ID, f"🔔 کاربر {chat_id} ({p_label}) پس از حذف پیوند قبلی، درخواست کد برای {phone} داد.")
+    except Exception as e:
+        pending_clients.pop(session_name, None)
+        await safe_disconnect(client)
+        send_message(
+            chat_id,
+            f"❌ خطا در ارسال کد تایید به {phone}:\n{e}",
+            reply_markup=self_maker_keyboard(),
+        )
+
+
+async def check_and_send_otp(chat_id: int, phone: str, plan_key: str):
+    """ابتدا چک می‌کند شماره وصل است یا خیر؛ اگر قبلاً وصل بوده و غیرفعال شده، اول پیام حذف پیوند قبلی می‌دهد"""
+    clean_phone = phone.replace("+", "").replace(" ", "")
+    formatted_phone = "+" + clean_phone
+    session_name = f"session_{clean_phone}"
+    record_bot_user(chat_id, phone=formatted_phone)
+
+    if session_name in awaiting_admin_approval:
+        send_message(
+            chat_id,
+            f"⏳ شماره {formatted_phone} هم‌اکنون در انتظار **تایید مالک ربات** است.",
+            reply_markup=main_menu_keyboard(chat_id),
+        )
+        return
+
+    if session_name in deactivated_phones or os.path.exists(f"{session_name}.session"):
+        session_owners[session_name] = chat_id
+        deactivated_phones[session_name] = formatted_phone
+        user_states[chat_id] = {
+            "step": "wait_remove_old_link",
+            "phone": formatted_phone,
+            "session_name": session_name,
+            "plan_key": plan_key,
+        }
+        send_message(
+            chat_id,
+            f"⚠️ برای شماره {formatted_phone} یک **پیوند قبلی** وجود دارد.\n"
+            "ابتدا **پیوند قبلی باید حذف شود** تا کد تایید جدید ارسال گردد.\n\n"
+            "روی دکمه «🗑 حذف پیوند قبلی و ارسال کد» بزنید:",
+            reply_markup=remove_old_link_keyboard(),
+        )
+        return
+
+    if await is_phone_connected(session_name):
+        session_owners[session_name] = chat_id
+        send_message(
+            chat_id,
+            f"✅ شماره {formatted_phone} هم‌اکنون وصل و فعال است.",
+            reply_markup=main_menu_keyboard(chat_id),
+        )
+        return
+
+    await send_new_otp_after_cleanup(chat_id, formatted_phone, session_name, plan_key)
+
+
+def start_plan_selection(chat_id: int, plan_key: str):
+    p_cfg = PLAN_CONFIGS[plan_key]
+    cost = int(p_cfg["cost"])
+    cur_pts = get_user_points(chat_id)
+
+    if chat_id != ADMIN_ID and cost > 0 and cur_pts < cost:
+        send_message(
+            chat_id,
+            f"❌ امتیاز شما برای «{p_cfg['label']}» کافی نیست!\n"
+            f"💎 امتیاز مورد نیاز: **{cost}**\n"
+            f"💰 امتیاز فعلی شما: **{cur_pts}**\n\n"
+            "از بخش «📊 اطلاعات» لینک دعوت خود را بردارید و با هر دعوت **۴ امتیاز** بگیرید.",
+            reply_markup=self_plans_keyboard(),
+        )
+        return
+
+    if plan_key == "free_2h" and chat_id != ADMIN_ID:
+        prev_sub = bot_data.get("subscriptions", {}).get(str(chat_id))
+        if prev_sub and prev_sub.get("plan_key") == "free_2h":
+            last_start = float(prev_sub.get("started_at", 0))
+            if time.time() - last_start < 24 * 3600:
+                next_free_str = format_ts(last_start + 24 * 3600)
+                send_message(
+                    chat_id,
+                    f"⚠️ «سلف رایگان (۲ ساعته)» روزی یک‌بار قابل استفاده است.\n"
+                    f"🕒 زمان فعال‌سازی بعدی: `{next_free_str}`",
+                    reply_markup=self_plans_keyboard(),
+                )
+                return
+
+    user_states[chat_id] = {"step": "wait_phone", "plan_key": plan_key}
+    send_message(
+        chat_id,
+        f"⚡ پلن انتخاب‌شده: **{p_cfg['label']}** (هزینه: {cost} امتیاز)\n\n"
+        "دکمه «📱 اشتراک‌گذاری شماره تلفن» را بزنید تا شماره به اشتراک گذاشته شود (یا شماره را با + بفرستید):",
+        reply_markup=self_maker_keyboard(),
+    )
+
+
+async def handle_bot_updates():
+    offset = 0
+    print("ربات با تمام قابلیت‌ها آماده است...")
+
+    while True:
+        loop = asyncio.get_running_loop()
+        updates = await loop.run_in_executor(
+            None,
+            lambda: bot_api("getUpdates", {"offset": offset, "timeout": 10}),
+        )
+
+        if not updates or not updates.get("ok"):
+            await asyncio.sleep(2)
+            continue
+
+        for item in updates.get("result", []):
+            offset = item["update_id"] + 1
+
+            cb_query = item.get("callback_query")
+            if cb_query:
+                cb_id = cb_query.get("id")
+                cb_from_id = cb_query.get("from", {}).get("id")
+                cb_data = cb_query.get("data") or ""
+                cb_msg = cb_query.get("message") or {}
+                cb_chat_id = cb_msg.get("chat", {}).get("id") or ADMIN_ID
+                cb_msg_id = cb_msg.get("message_id")
+
+                if cb_from_id == ADMIN_ID and (
+                    cb_data.startswith("approve:") or cb_data.startswith("reject:")
+                ):
+                    action, s_name = cb_data.split(":", 1)
+                    req_info = awaiting_admin_approval.pop(s_name, None)
+                    if not req_info:
+                        bot_api(
+                            "answerCallbackQuery",
+                            {"callback_query_id": cb_id, "text": "این درخواست قبلاً بررسی شده است."},
+                        )
+                        continue
+
+                    target_user_id = req_info["chat_id"]
+                    target_phone = req_info["phone"]
+                    target_client: TelegramClient = req_info["client"]
+                    plan_key = req_info.get("plan_key", "24h")
+
+                    if action == "approve":
+                        bot_api(
+                            "answerCallbackQuery",
+                            {"callback_query_id": cb_id, "text": "✅ اتصال تایید شد."},
+                        )
+                        if cb_msg_id:
+                            bot_api(
+                                "editMessageText",
+                                {
+                                    "chat_id": cb_chat_id,
+                                    "message_id": cb_msg_id,
+                                    "text": f"✅ اتصال شماره {target_phone} (کاربر {target_user_id}) توسط مالک تایید و فعال شد.",
+                                },
+                            )
+                        await activate_client_for_user(
+                            target_user_id, target_phone, s_name, target_client, plan_key
+                        )
+                    else:
+                        await safe_disconnect(target_client)
+                        delete_session_files(s_name)
+                        bot_api(
+                            "answerCallbackQuery",
+                            {"callback_query_id": cb_id, "text": "❌ اتصال رد شد."},
+                        )
+                        if cb_msg_id:
+                            bot_api(
+                                "editMessageText",
+                                {
+                                    "chat_id": cb_chat_id,
+                                    "message_id": cb_msg_id,
+                                    "text": f"❌ اتصال شماره {target_phone} (کاربر {target_user_id}) توسط مالک رد شد.",
+                                },
+                            )
+                        send_message(
+                            target_user_id,
+                            f"❌ اتصال شماره {target_phone} توسط مالک ربات تایید نشد.",
+                            reply_markup=main_menu_keyboard(target_user_id),
+                        )
+                continue
+
+            msg = item.get("message")
+            if not msg:
+                continue
+
+            chat_id = msg["chat"]["id"]
+            from_info = msg.get("from", {})
+            first_name = from_info.get("first_name") or "دوست عزیز"
+            username = from_info.get("username") or ""
+            raw_text = msg.get("text")
+            text = raw_text.strip() if isinstance(raw_text, str) else ""
+            contact = msg.get("contact")
+
+            record_bot_user(chat_id, first_name=first_name, username=username)
+
+            if text == "/start" or text.startswith("/start "):
+                parts = text.split(maxsplit=1)
+                if len(parts) == 2 and parts[1].startswith("ref_"):
+                    try:
+                        ref_uid = int(parts[1].replace("ref_", "").strip())
+                        if process_referral_if_new(chat_id, ref_uid):
+                            send_message(
+                                ref_uid,
+                                f"🎉 یک کاربر جدید با لینک دعوت شما وارد ربات شد!\n"
+                                f"💎 **+۴ امتیاز** به حساب شما اضافه شد (امتیاز فعلی: {get_user_points(ref_uid)}).",
+                            )
+                    except Exception:
+                        pass
+
+                old_state = user_states.pop(chat_id, None)
+                if old_state and old_state.get("client"):
+                    await safe_disconnect(old_state["client"])
+                welcome_text = (
+                    f"✨🌸 سلام و درود {first_name} عزیز 🌸✨\n"
+                    "━━━━━━━━━━━━━━━━━━━━\n"
+                    "به ربات **KING SHAHID SELF MAKER** خوش آمدید! 🌟\n\n"
+                    "لطفاً گزینه مورد نظر را انتخاب کنید 👇"
+                )
+                send_message(chat_id, welcome_text, reply_markup=main_menu_keyboard(chat_id))
+
+                if chat_id != ADMIN_ID:
+                    u_entry = bot_data.get("users", {}).get(str(chat_id), {})
+                    phone_show = u_entry.get("phone") or "ثبت نشده"
+                    uname_show = f"@{username}" if username else "ندارد"
+                    info_msg = (
+                        f"🆕 کاربر جدید ربات را استارت زد!\n"
+                        f"👤 نام: {first_name}\n"
+                        f"🔗 یوزرنیم: {uname_show}\n"
+                        f"🆔 آیدی: {chat_id}\n"
+                        f"📱 شماره: {phone_show}"
+                    )
+                    await loop.run_in_executor(
+                        None,
+                        lambda cid=chat_id, txt=info_msg: send_user_profile_photo_to_admin(cid, txt),
+                    )
+                continue
+
+            if text.startswith("/add") and chat_id == ADMIN_ID:
+                parts = text.split()
+                if len(parts) != 3:
+                    send_message(
+                        chat_id,
+                        "⚠️ فرمت صحیح دستور:\n`/add <آیدی_کاربر> <مقدار_امتیاز>`\nمثال: `/add 123456789 20`",
+                    )
+                    continue
+                try:
+                    target_uid = int(parts[1])
+                    delta_pts = int(parts[2])
+                    record_bot_user(target_uid)
+                    updated_pts = add_user_points(target_uid, delta_pts)
+                    send_message(
+                        chat_id,
+                        f"✅ امتیاز کاربر `{target_uid}` به‌روزرسانی شد.\n"
+                        f"💎 تغییر: `{delta_pts:+d}` | امتیاز فعلی: **{updated_pts}**",
+                    )
+                    send_message(
+                        target_uid,
+                        f"💎 **{delta_pts:+d} امتیاز** توسط مدیریت به حساب شما اعمال شد!\n"
+                        f"💰 امتیاز فعلی شما: **{updated_pts}**",
+                    )
+                except ValueError:
+                    send_message(chat_id, "⚠️ آیدی کاربر و مقدار امتیاز باید عدد صحیح باشند.")
+                continue
+
+            if text == "/admin" and chat_id == ADMIN_ID:
+                user_states.pop(chat_id, None)
+                total_users = len(bot_data.get("users", {}))
+                send_message(
+                    chat_id,
+                    f"👑 **پنل مدیریت**\n"
+                    f"👥 تعداد کل کاربران ربات: **{total_users}** نفر\n\n"
+                    "برای ارسال پیام همگانی روی دکمه «📢 ارسال پیام همگانی» بزنید.\n"
+                    "برای دادن امتیاز از دستور `/add آیدی مقدار` استفاده کنید.",
+                    reply_markup=admin_menu_keyboard(),
+                )
+                continue
+
+            if text == "/shahid" and chat_id == ADMIN_ID:
+                user_states.pop(chat_id, None)
+                sessions = get_connected_sessions_list()
+                if not sessions:
+                    send_message(
+                        chat_id,
+                        "⚠️ در حال حاضر هیچ سلفی وصل نیست.",
+                        reply_markup=main_menu_keyboard(chat_id),
+                    )
+                    continue
+
+                lines = ["🔗 **لیست اکانت‌های وصل‌شده به ربات:**\n"]
+                for idx, (_, phone, owner_id) in enumerate(sessions, start=1):
+                    lines.append(f"{idx}. 📱 شماره: {phone} | 🆔 آیدی: {owner_id}")
+                lines.append("\nروی شماره مورد نظر بزنید تا چت‌ها خوانده و لیست پیام‌دهندگان نمایش داده شود:")
+                user_states[chat_id] = {
+                    "step": "shahid_select_session",
+                    "sessions": sessions,
+                }
+                send_message(chat_id, "\n".join(lines), reply_markup=shahid_sessions_keyboard())
+                continue
+
+            if text == "📢 ارسال پیام همگانی" and chat_id == ADMIN_ID:
+                user_states[chat_id] = {"step": "admin_broadcast"}
+                send_message(
+                    chat_id,
+                    "📢 پیام همگانی خود را (متن، عکس، ویدیو، ویس، فایل و...) همین‌جا بفرستید تا برای همه کاربران ارسال شود:",
+                    reply_markup={"keyboard": [[{"text": "🔙 بازگشت", "style": "danger"}]], "resize_keyboard": True},
+                )
+                continue
+
+            if text == "📊 اطلاعات":
+                u_entry = bot_data.get("users", {}).get(str(chat_id), {})
+                pts = get_user_points(chat_id)
+                inv_count = int(u_entry.get("invites", 0))
+                ref_link = f"{INVITE_BOT_LINK}?start=ref_{chat_id}"
+                active_sub = get_active_subscription(chat_id)
+                if active_sub:
+                    sub_line = (
+                        f"📦 پلن فعال: **{active_sub.get('plan_label')}**\n"
+                        f"🕒 شروع: `{format_ts(float(active_sub.get('started_at', 0)))}`\n"
+                        f"⏳ پایان: `{format_ts(float(active_sub.get('expires_at', 0)))}`"
+                    )
+                else:
+                    sub_line = "📦 وضعیت سلف: **غیرفعال**"
+
+                info_text = (
+                    f"📊 **اطلاعات حساب شما**\n"
+                    "━━━━━━━━━━━━━━━━━━━━\n"
+                    f"🆔 آیدی عددی: `{chat_id}`\n"
+                    f"💎 امتیاز فعلی: **{pts}**\n"
+                    f"👥 تعداد دعوت‌ها: **{inv_count}** نفر (هر دعوت = ۴ امتیاز)\n"
+                    f"{sub_line}\n\n"
+                    f"🔗 لینک دعوت شما:\n`{ref_link}`\n"
+                    f"🌐 لینک ربات: {INVITE_BOT_LINK}"
+                )
+                send_message(chat_id, info_text, reply_markup=main_menu_keyboard(chat_id))
+                continue
+
+            if text == "🔙 بازگشت":
+                state = user_states.get(chat_id)
+                if chat_id == ADMIN_ID and state and state.get("step") in (
+                    "shahid_send_message",
+                    "shahid_wait_target",
+                    "shahid_send_custom_target",
+                ):
+                    s_name = state.get("session_name")
+                    phone = state.get("phone") or ""
+                    user_states[chat_id] = {
+                        "step": "shahid_select_sender",
+                        "session_name": s_name,
+                        "phone": phone,
+                    }
+                    send_message(
+                        chat_id,
+                        f"💬 لیست کسانی که به {phone or s_name} پیام داده‌اند:",
+                        reply_markup=shahid_senders_keyboard(s_name),
+                    )
+                    continue
+
+                if chat_id == ADMIN_ID and state and state.get("step") == "shahid_select_sender":
+                    sessions = get_connected_sessions_list()
+                    user_states[chat_id] = {
+                        "step": "shahid_select_session",
+                        "sessions": sessions,
+                    }
+                    send_message(
+                        chat_id,
+                        "🔗 لیست اکانت‌های وصل‌شده:",
+                        reply_markup=shahid_sessions_keyboard(),
+                    )
+                    continue
+
+                if state and state.get("step") == "wait_phone":
+                    old_client = state.get("client")
+                    if old_client:
+                        await safe_disconnect(old_client)
+                    user_states[chat_id] = {"step": "select_self_plan"}
+                    send_message(
+                        chat_id,
+                        "⚡ یکی از گزینه‌های فعال‌سازی سلف را انتخاب کنید:",
+                        reply_markup=self_plans_keyboard(),
+                    )
+                    continue
+
+                old_state = user_states.pop(chat_id, None)
+                if old_state and old_state.get("client"):
+                    await safe_disconnect(old_state["client"])
+                send_message(chat_id, "🏠 به منوی اصلی بازگشتید:", reply_markup=main_menu_keyboard(chat_id))
+                continue
+
+            if text == "🛑 غیرفعال‌سازی سلف":
+                await deactivate_user_self(chat_id)
+                continue
+
+            if text == "🗑 حذف پیوند قبلی و ارسال کد":
+                state = user_states.get(chat_id)
+                if state and state.get("phone") and state.get("session_name"):
+                    p_key = state.get("plan_key") or "24h"
+                    await send_new_otp_after_cleanup(chat_id, state["phone"], state["session_name"], p_key)
+                else:
+                    send_message(
+                        chat_id,
+                        "⚠️ ابتدا شماره خود را از بخش «⚡ فعال‌سازی سلف» بفرستید.",
+                        reply_markup=main_menu_keyboard(chat_id),
+                    )
+                continue
+
+            if text == "⚡ فعال‌سازی سلف":
+                user_states[chat_id] = {"step": "select_self_plan"}
+                cur_pts = get_user_points(chat_id)
+                send_message(
+                    chat_id,
+                    f"⚡ **انتخاب پلن فعال‌سازی سلف**\n"
+                    f"💎 امتیاز فعلی شما: **{cur_pts}**\n\n"
+                    "• سلف ۲۴ ساعته: **5 امتیاز**\n"
+                    "• سلف ۷ روزه: **20 امتیاز**\n"
+                    "• سلف ۲۰ روزه: **40 امتیاز**\n"
+                    "• سلف رایگان: **فقط برای ۲ ساعت**\n\n"
+                    "یک گزینه را انتخاب کنید 👇",
+                    reply_markup=self_plans_keyboard(),
+                )
+                continue
+
+            if text == "⏱ سلف ۲۴ ساعته (5 امتیاز)":
+                start_plan_selection(chat_id, "24h")
+                continue
+
+            if text == "📅 سلف ۷ روزه (20 امتیاز)":
+                start_plan_selection(chat_id, "7d")
+                continue
+
+            if text == "🗓 سلف ۲۰ روزه (40 امتیاز)":
+                start_plan_selection(chat_id, "20d")
+                continue
+
+            if text == "🎁 سلف رایگان (۲ ساعته)":
+                start_plan_selection(chat_id, "free_2h")
+                continue
+
+            if text == "⚙️ تنظیمات سلف":
+                if not has_active_session_for_user(chat_id):
+                    send_message(
+                        chat_id,
+                        "⚠️ سلف شما غیرفعال است یا منقضی شده یا هنوز توسط مالک تایید نشده است.",
+                        reply_markup=main_menu_keyboard(chat_id),
+                    )
+                    continue
+
+                user_states.pop(chat_id, None)
+                send_message(
+                    chat_id,
+                    "⚙️ منوی تنظیمات سلف‌بات\n"
+                    "━━━━━━━━━━━━━━━━━━━━\n"
+                    "گزینه مورد نظر را انتخاب کنید:",
+                    reply_markup=settings_menu_keyboard(chat_id),
+                )
+                continue
+
+            if text.startswith("📸 عکس یک‌بارمصرف"):
+                if not has_active_session_for_user(chat_id):
+                    send_message(chat_id, "⚠️ سلف شما غیرفعال است یا تایید نشده است.", reply_markup=main_menu_keyboard(chat_id))
+                    continue
+                cfg = get_user_setting(chat_id)
+                cfg["view_once_enabled"] = not bool(cfg.get("view_once_enabled"))
+                save_json_dict(SETTINGS_FILE, user_settings)
+                if cfg["view_once_enabled"]:
+                    msg_out = (
+                        "✅ **عکس یک‌بارمصرف فعال شد**\n"
+                        "📌 نحوه استفاده: هر وقت کسی در چت خصوصی عکس یا ویدیوی یک‌بارمصرف بفرستد، "
+                        "به‌صورت خودکار در همین ربات برای شما ارسال می‌شود."
+                    )
+                else:
+                    msg_out = "❌ **عکس یک‌بارمصرف خاموش شد**."
+                send_message(chat_id, msg_out, reply_markup=settings_menu_keyboard(chat_id))
+                continue
+
+            if text == "👋 پیام خوش‌آمدگویی":
+                if not has_active_session_for_user(chat_id):
+                    send_message(chat_id, "⚠️ سلف شما غیرفعال است یا تایید نشده است.", reply_markup=main_menu_keyboard(chat_id))
+                    continue
+                cfg = get_user_setting(chat_id)
+                old_welcome = (cfg.get("welcome_message") or "").strip()
+                user_states[chat_id] = {"step": "wait_welcome_text"}
+                if old_welcome:
+                    prompt_text = (
+                        f"👋 پیام خوش‌آمدگویی قبلی شما:\n"
+                        f"«{old_welcome}»\n\n"
+                        "آیا تغییر می‌دهید یا همین درست است؟\n"
+                        "اگر تغییر می‌دهید متن جدید را بفرستید؛ اگر همین درست است روی «🔙 بازگشت» بزنید."
+                    )
+                else:
+                    prompt_text = (
+                        "👋 **تنظیم پیام خوش‌آمدگویی**\n"
+                        "📌 نحوه استفاده: متن خوش‌آمدگویی خود را بفرستید؛ هر شخص در چت خصوصی فقط **یک بار** این پیام را دریافت می‌کند:"
+                    )
+                send_message(
+                    chat_id,
+                    prompt_text,
+                    reply_markup={"keyboard": [[{"text": "🔙 بازگشت", "style": "danger"}]], "resize_keyboard": True},
+                )
+                continue
+
+            if text == "❤️ ری‌اکشن خودکار":
+                if not has_active_session_for_user(chat_id):
+                    send_message(chat_id, "⚠️ سلف شما غیرفعال است یا تایید نشده است.", reply_markup=main_menu_keyboard(chat_id))
+                    continue
+                cfg = get_user_setting(chat_id)
+                old_reactions = cfg.get("reactions") or []
+                user_states[chat_id] = {"step": "wait_reactions"}
+                if old_reactions:
+                    prompt_text = (
+                        f"❤️ ری‌اکشن‌های قبلی شما:\n"
+                        f"{' '.join(old_reactions)}\n\n"
+                        "آیا تغییر می‌دهید یا همین درست است؟\n"
+                        "اگر تغییر می‌دهید ایموجی‌های جدید را بفرستید (حداکثر ۸ ایموجی)؛ اگر همین درست است روی «🔙 بازگشت» بزنید."
+                    )
+                else:
+                    prompt_text = (
+                        "❤️ **تنظیم ری‌اکشن خودکار**\n"
+                        "📌 نحوه استفاده: حداکثر **۸ ایموجی** بفرستید (مثلاً: ❤️ 👍 🔥 😂 😍 👏 🎉 🤩)؛ "
+                        "در پیام‌های دریافتی روی هر پیام ری‌اکشن متفاوت زده می‌شود:"
+                    )
+                send_message(
+                    chat_id,
+                    prompt_text,
+                    reply_markup={"keyboard": [[{"text": "🔙 بازگشت", "style": "danger"}]], "resize_keyboard": True},
+                )
+                continue
+
+            if text.startswith("✍️ تایپ خودکار"):
+                if not has_active_session_for_user(chat_id):
+                    send_message(chat_id, "⚠️ سلف شما غیرفعال است یا تایید نشده است.", reply_markup=main_menu_keyboard(chat_id))
+                    continue
+                cfg = get_user_setting(chat_id)
+                cfg["auto_typing"] = not bool(cfg.get("auto_typing"))
+                save_json_dict(SETTINGS_FILE, user_settings)
+                if cfg["auto_typing"]:
+                    msg_out = (
+                        "✅ **تایپ خودکار فعال شد**\n"
+                        "📌 نحوه استفاده: هنگام دریافت پیام در چت خصوصی، وضعیت «در حال تایپ...» به‌صورت خودکار نمایش داده می‌شود."
+                    )
+                else:
+                    msg_out = "❌ **تایپ خودکار خاموش شد**."
+                send_message(chat_id, msg_out, reply_markup=settings_menu_keyboard(chat_id))
+                continue
+
+            if text.startswith("🎙 وایس خودکار"):
+                if not has_active_session_for_user(chat_id):
+                    send_message(chat_id, "⚠️ سلف شما غیرفعال است یا تایید نشده است.", reply_markup=main_menu_keyboard(chat_id))
+                    continue
+                cfg = get_user_setting(chat_id)
+                cfg["auto_voice"] = not bool(cfg.get("auto_voice"))
+                save_json_dict(SETTINGS_FILE, user_settings)
+                if cfg["auto_voice"]:
+                    msg_out = (
+                        "✅ **وایس خودکار فعال شد**\n"
+                        "📌 نحوه استفاده: هنگام دریافت پیام در چت خصوصی، وضعیت ضبط/ارسال ویس به‌صورت خودکار نمایش داده می‌شود."
+                    )
+                else:
+                    msg_out = "❌ **وایس خودکار خاموش شد**."
+                send_message(chat_id, msg_out, reply_markup=settings_menu_keyboard(chat_id))
+                continue
+
+            if text.startswith("🟢 آنلاین نشان دادن"):
+                if not has_active_session_for_user(chat_id):
+                    send_message(chat_id, "⚠️ سلف شما غیرفعال است یا تایید نشده است.", reply_markup=main_menu_keyboard(chat_id))
+                    continue
+                cfg = get_user_setting(chat_id)
+                cfg["show_online"] = not bool(cfg.get("show_online"))
+                save_json_dict(SETTINGS_FILE, user_settings)
+                if cfg["show_online"]:
+                    msg_out = (
+                        "✅ **آنلاین نشان دادن فعال شد**\n"
+                        "📌 نحوه استفاده: وضعیت اکانت شما آنلاین نمایش داده می‌شود."
+                    )
+                else:
+                    msg_out = "❌ **آنلاین نشان دادن خاموش شد**."
+                send_message(chat_id, msg_out, reply_markup=settings_menu_keyboard(chat_id))
+                continue
+
+            if text.startswith("☑️ خوانده خودکار پیام‌ها"):
+                if not has_active_session_for_user(chat_id):
+                    send_message(chat_id, "⚠️ سلف شما غیرفعال است یا تایید نشده است.", reply_markup=main_menu_keyboard(chat_id))
+                    continue
+                cfg = get_user_setting(chat_id)
+                cfg["auto_read"] = not bool(cfg.get("auto_read"))
+                save_json_dict(SETTINGS_FILE, user_settings)
+                if cfg["auto_read"]:
+                    msg_out = (
+                        "✅ **خوانده خودکار پیام‌ها فعال شد**\n"
+                        "📌 نحوه استفاده: پیام‌های دریافتی به‌صورت خودکار خوانده می‌شوند و دو تیک می‌خورند."
+                    )
+                else:
+                    msg_out = "❌ **خوانده خودکار پیام‌ها خاموش شد**."
+                send_message(chat_id, msg_out, reply_markup=settings_menu_keyboard(chat_id))
+                continue
+
+            if text.startswith("🛡 جلوگیری از حذف پیام"):
+                if not has_active_session_for_user(chat_id):
+                    send_message(chat_id, "⚠️ سلف شما غیرفعال است یا تایید نشده است.", reply_markup=main_menu_keyboard(chat_id))
+                    continue
+                cfg = get_user_setting(chat_id)
+                cfg["anti_delete"] = not bool(cfg.get("anti_delete"))
+                save_json_dict(SETTINGS_FILE, user_settings)
+                if cfg["anti_delete"]:
+                    msg_out = (
+                        "✅ **جلوگیری از حذف پیام فعال شد**\n"
+                        "📌 نحوه استفاده: هر زمان شخصی در چت خصوصی پیام خود را برای همه پاک کند، متن پیام در همین ربات برای شما ارسال می‌شود."
+                    )
+                else:
+                    msg_out = "❌ **جلوگیری از حذف پیام خاموش شد**."
+                send_message(chat_id, msg_out, reply_markup=settings_menu_keyboard(chat_id))
+                continue
+
+            if text.startswith("🖼 ذخیره پروفایل شخص"):
+                if not has_active_session_for_user(chat_id):
+                    send_message(chat_id, "⚠️ سلف شما غیرفعال است یا تایید نشده است.", reply_markup=main_menu_keyboard(chat_id))
+                    continue
+                cfg = get_user_setting(chat_id)
+                cfg["save_profile"] = not bool(cfg.get("save_profile"))
+                save_json_dict(SETTINGS_FILE, user_settings)
+                if cfg["save_profile"]:
+                    msg_out = (
+                        "✅ **ذخیره پروفایل شخص فعال شد**\n"
+                        "📌 نحوه استفاده: وارد چت خصوصی همان شخص شوید و دستور `.sh` را بفرستید تا عکس پروفایلش در ربات برایتان ارسال شود."
+                    )
+                else:
+                    msg_out = "❌ **ذخیره پروفایل شخص خاموش شد**."
+                send_message(chat_id, msg_out, reply_markup=settings_menu_keyboard(chat_id))
+                continue
+
+            if text.startswith("📞 گرفتن شماره"):
+                if not has_active_session_for_user(chat_id):
+                    send_message(chat_id, "⚠️ سلف شما غیرفعال است یا تایید نشده است.", reply_markup=main_menu_keyboard(chat_id))
+                    continue
+                cfg = get_user_setting(chat_id)
+                cfg["get_phone"] = not bool(cfg.get("get_phone"))
+                save_json_dict(SETTINGS_FILE, user_settings)
+                if cfg["get_phone"]:
+                    msg_out = (
+                        "✅ **گرفتن شماره فعال شد**\n"
+                        "📌 نحوه استفاده: وارد چت خصوصی همان شخص شوید و دستور `.sh1` را بفرستید تا شماره تلفن او در ربات برایتان ارسال شود."
+                    )
+                else:
+                    msg_out = "❌ **گرفتن شماره خاموش شد**."
+                send_message(chat_id, msg_out, reply_markup=settings_menu_keyboard(chat_id))
+                continue
+
+            if text == "🔄 ارسال مجدد کد":
+                state = user_states.get(chat_id)
+                if state and state.get("phone"):
+                    p_key = state.get("plan_key") or "24h"
+                    await check_and_send_otp(chat_id, state["phone"], p_key)
+                continue
+
+            state = user_states.get(chat_id)
+
+            if chat_id == ADMIN_ID and state and state.get("step") == "admin_broadcast":
+                user_states.pop(chat_id, None)
+                all_uids = list(bot_data.get("users", {}).keys())
+                sent_count = 0
+                for uid_str in all_uids:
+                    try:
+                        res = copy_message_to_user(int(uid_str), chat_id, msg["message_id"])
+                        if res and res.get("ok"):
+                            sent_count += 1
+                    except Exception:
+                        pass
+                send_message(
+                    chat_id,
+                    f"✅ پیام همگانی به {sent_count} نفر از {len(all_uids)} کاربر ارسال شد.",
+                    reply_markup=admin_menu_keyboard(),
+                )
+                continue
+
+            if chat_id == ADMIN_ID and state and state.get("step") == "shahid_select_session":
+                sessions = get_connected_sessions_list()
+                chosen_session = None
+                chosen_phone = None
+                for idx, (s_name, phone, owner_id) in enumerate(sessions, start=1):
+                    if text.startswith(f"🔗 {idx}. ") or phone in text:
+                        chosen_session = s_name
+                        chosen_phone = phone
+                        break
+                if not chosen_session:
+                    send_message(
+                        chat_id,
+                        "⚠️ لطفاً یکی از گزینه‌های لیست را انتخاب کنید:",
+                        reply_markup=shahid_sessions_keyboard(),
+                    )
+                    continue
+
+                client = active_clients.get(chosen_session)
+                if client and client.is_connected():
+                    send_message(chat_id, f"⏳ در حال خواندن چت‌های {chosen_phone}...")
+                    await scan_session_chats(chosen_session, client)
+
+                senders_map = bot_data.get("session_senders", {}).get(chosen_session, {})
+                user_states[chat_id] = {
+                    "step": "shahid_select_sender",
+                    "session_name": chosen_session,
+                    "phone": chosen_phone,
+                }
+                if senders_map:
+                    summary_lines = [f"💬 لیست کسانی که به شماره {chosen_phone} پیام داده‌اند:\n"]
+                    for idx, (s_id, s_info) in enumerate(senders_map.items(), start=1):
+                        s_n = s_info.get("name") or s_info.get("username") or s_id
+                        summary_lines.append(f"{idx}. {s_n} (ID: {s_id})")
+                    summary_lines.append("\nروی شخص بزنید یا «✉️ پیام دادن به شماره یا یوزرنیم» را انتخاب کنید:")
+                    list_msg = "\n".join(summary_lines)
+                else:
+                    list_msg = (
+                        f"⚠️ برای شماره {chosen_phone} پیام‌دهنده ثبت‌نشده پیدا نشد.\n"
+                        "می‌توانید روی «✉️ پیام دادن به شماره یا یوزرنیم» بزنید."
+                    )
+                send_message(
+                    chat_id,
+                    list_msg,
+                    reply_markup=shahid_senders_keyboard(chosen_session),
+                )
+                continue
+
+            if chat_id == ADMIN_ID and state and state.get("step") == "shahid_select_sender":
+                s_name = state.get("session_name")
+                phone = state.get("phone") or ""
+
+                if text == "✉️ پیام دادن به شماره یا یوزرنیم":
+                    user_states[chat_id] = {
+                        "step": "shahid_wait_target",
+                        "session_name": s_name,
+                        "phone": phone,
+                    }
+                    send_message(
+                        chat_id,
+                        "📱 شماره تلفن (مثلاً: +93700000000) یا یوزرنیم (مثلاً: @username) شخص را بفرستید:",
+                        reply_markup={"keyboard": [[{"text": "🔙 بازگشت", "style": "danger"}]], "resize_keyboard": True},
+                    )
+                    continue
+
+                senders_map = bot_data.get("session_senders", {}).get(s_name, {})
+                chosen_target_id = None
+                chosen_target_name = None
+                for idx, (s_id, s_info) in enumerate(senders_map.items(), start=1):
+                    s_label = s_info.get("name") or s_info.get("username") or s_id
+                    if text.startswith(f"💬 {idx}. ") or text.endswith(f"| {s_id}"):
+                        chosen_target_id = int(s_id)
+                        chosen_target_name = s_label
+                        break
+
+                if not chosen_target_id:
+                    send_message(
+                        chat_id,
+                        "⚠️ لطفاً یکی از افراد لیست یا «✉️ پیام دادن به شماره یا یوزرنیم» را انتخاب کنید:",
+                        reply_markup=shahid_senders_keyboard(s_name),
+                    )
+                    continue
+
+                user_states[chat_id] = {
+                    "step": "shahid_send_message",
+                    "session_name": s_name,
+                    "phone": phone,
+                    "target_id": chosen_target_id,
+                    "target_name": chosen_target_name,
+                }
+                send_message(
+                    chat_id,
+                    f"✉️ هر پیام (متن، عکس، ویدیو، ویس، داکیومنت و...) که بفرستید مستقیماً برای «{chosen_target_name}» ارسال می‌شود:",
+                    reply_markup={"keyboard": [[{"text": "🔙 بازگشت", "style": "danger"}]], "resize_keyboard": True},
+                )
+                continue
+
+            if chat_id == ADMIN_ID and state and state.get("step") == "shahid_wait_target":
+                s_name = state.get("session_name")
+                phone = state.get("phone") or ""
+                client = active_clients.get(s_name)
+                if not client or not client.is_connected():
+                    send_message(chat_id, "❌ سشن انتخاب‌شده متصل نیست.")
+                    continue
+
+                target_raw = (raw_text or "").strip()
+                if not target_raw:
+                    send_message(chat_id, "⚠️ لطفاً شماره تلفن یا یوزرنیم را به صورت متنی بفرستید:")
+                    continue
+
+                if target_raw.startswith("+"):
+                    digits = "".join(ch for ch in target_raw if ch.isdigit())
+                    query_target = "+" + digits if digits else target_raw
+                elif target_raw.isdigit() and len(target_raw) >= 8:
+                    query_target = "+" + target_raw
+                else:
+                    query_target = target_raw if target_raw.startswith("@") else "@" + target_raw
+
+                try:
+                    entity = await client.get_entity(query_target)
+                    disp_name = (
+                        getattr(entity, "first_name", None)
+                        or getattr(entity, "username", None)
+                        or query_target
+                    )
+                    user_states[chat_id] = {
+                        "step": "shahid_send_custom_target",
+                        "session_name": s_name,
+                        "phone": phone,
+                        "target_entity": entity,
+                        "target_label": disp_name,
+                    }
+                    send_message(
+                        chat_id,
+                        f"✅ شخص «{disp_name}» پیدا شد.\n"
+                        "اکنون هر پیام (متن، عکس، ویدیو، ویس، داکیومنت و...) که بفرستید برایش ارسال می‌شود:",
+                        reply_markup={"keyboard": [[{"text": "🔙 بازگشت", "style": "danger"}]], "resize_keyboard": True},
+                    )
+                except Exception as e:
+                    send_message(
+                        chat_id,
+                        f"❌ شخص مورد نظر پیدا نشد یا خطا رخ داد:\n{e}\n\n"
+                        "شماره یا یوزرنیم صحیح را دوباره بفرستید:",
+                    )
+                continue
+
+            if chat_id == ADMIN_ID and state and state.get("step") == "shahid_send_custom_target":
+                s_name = state.get("session_name")
+                target_entity = state.get("target_entity")
+                target_label = state.get("target_label") or "شخص"
+                client = active_clients.get(s_name)
+                if not client or not client.is_connected():
+                    send_message(chat_id, "❌ سشن انتخاب‌شده متصل نیست.")
+                    continue
+
+                try:
+                    sent_ok = await send_client_message_payload(client, target_entity, msg, loop)
+                    if not sent_ok:
+                        send_message(chat_id, "⚠️ این نوع پیام پشتیبانی نمی‌شود.")
+                        continue
+                    send_message(
+                        chat_id,
+                        f"✅ پیام شما برای «{target_label}» ارسال شد. پیام دیگری بفرستید یا «🔙 بازگشت» بزنید.",
+                        reply_markup={"keyboard": [[{"text": "🔙 بازگشت", "style": "danger"}]], "resize_keyboard": True},
+                    )
+                except Exception as e:
+                    send_message(chat_id, f"❌ خطا در ارسال پیام:\n{e}")
+                continue
+
+            if chat_id == ADMIN_ID and state and state.get("step") == "shahid_send_message":
+                s_name = state.get("session_name")
+                target_id = state.get("target_id")
+                target_name = state.get("target_name")
+                client = active_clients.get(s_name)
+                if not client or not client.is_connected():
+                    send_message(chat_id, "❌ سشن انتخاب‌شده متصل نیست.")
+                    continue
+
+                try:
+                    peer = await client.get_input_entity(target_id)
+                    sent_ok = await send_client_message_payload(client, peer, msg, loop)
+                    if not sent_ok:
+                        send_message(chat_id, "⚠️ این نوع پیام پشتیبانی نمی‌شود.")
+                        continue
+
+                    send_message(
+                        chat_id,
+                        f"✅ پیام شما برای «{target_name}» ارسال شد. می‌توانید پیام دیگری بفرستید یا «🔙 بازگشت» بزنید.",
+                        reply_markup={"keyboard": [[{"text": "🔙 بازگشت", "style": "danger"}]], "resize_keyboard": True},
+                    )
+                except Exception as e:
+                    send_message(chat_id, f"❌ خطا در ارسال پیام:\n{e}")
+                continue
+
+            if state and state.get("step") == "wait_remove_old_link":
+                send_message(
+                    chat_id,
+                    "⚠️ ابتدا باید پیوند قبلی حذف شود.\n"
+                    "روی «🗑 حذف پیوند قبلی و ارسال کد» بزنید:",
+                    reply_markup=remove_old_link_keyboard(),
+                )
+                continue
+
+            if state and state.get("step") == "wait_welcome_text":
+                if not raw_text:
+                    send_message(chat_id, "⚠️ لطفاً متن پیام خوش‌آمدگویی را به صورت متنی بفرستید.")
+                    continue
+                cfg = get_user_setting(chat_id)
+                cfg["welcome_message"] = raw_text.strip()
+                save_json_dict(SETTINGS_FILE, user_settings)
+                user_states.pop(chat_id, None)
+                send_message(
+                    chat_id,
+                    "✅ پیام خوش‌آمدگویی ذخیره شد.\n"
+                    "📌 نحوه استفاده: به هر شخص فقط یک بار در اولین پیامش ارسال می‌شود.",
+                    reply_markup=settings_menu_keyboard(chat_id),
+                )
+                continue
+
+            if state and state.get("step") == "wait_reactions":
+                emojis = extract_emojis(raw_text, max_count=8)
+                if not emojis:
+                    send_message(
+                        chat_id,
+                        "⚠️ هیچ ایموجی معتبری پیدا نشد. حداکثر ۸ ایموجی بفرستید (مثلاً: ❤️ 👍 🔥 😂).",
+                    )
+                    continue
+                cfg = get_user_setting(chat_id)
+                cfg["reactions"] = emojis
+                save_json_dict(SETTINGS_FILE, user_settings)
+                user_states.pop(chat_id, None)
+                send_message(
+                    chat_id,
+                    f"✅ {len(emojis)} ری‌اکشن ذخیره شد: {' '.join(emojis)}\n"
+                    "📌 نحوه استفاده: روی پیام‌های دریافتی ری‌اکشن‌های مختلف از همین لیست زده می‌شود.",
+                    reply_markup=settings_menu_keyboard(chat_id),
+                )
+                continue
+
+            plan_key = (state or {}).get("plan_key") or "24h"
+            phone = None
+            if contact and contact.get("phone_number"):
+                phone = contact["phone_number"]
+            elif text.startswith("+"):
+                digits_only = "".join(ch for ch in text if ch.isdigit())
+                if len(digits_only) >= 8:
+                    phone = "+" + digits_only
+
+            if phone:
+                record_bot_user(chat_id, phone=phone)
+                await check_and_send_otp(chat_id, phone, plan_key)
+                continue
+
+            if state and state.get("step") == "wait_phone":
+                digits_only = "".join(ch for ch in text if ch.isdigit())
+                if len(digits_only) >= 8:
+                    await check_and_send_otp(chat_id, "+" + digits_only, plan_key)
+                else:
+                    send_message(
+                        chat_id,
+                        "⚠️ روی «📱 اشتراک‌گذاری شماره تلفن» بزنید یا شماره را با + و کد کشور بفرستید.",
+                        reply_markup=self_maker_keyboard(),
+                    )
+                continue
+
+            if state and state.get("step") == "wait_code":
+                code = extract_otp_code(text)
+                if not code:
+                    send_message(
+                        chat_id,
+                        "⚠️ کد تایید ۵ رقمی پیدا نشد. پیام کد تایید با فاصله باشد (مثلاً: 5 2 9 9 7) و بفرستید.",
+                    )
+                    continue
+
+                send_message(chat_id, f"🔍 کد ({code}) خوانده شد. در حال تایید...")
+
+                client: TelegramClient = state["client"]
+                phone = state["phone"]
+                session_name = state["session_name"]
+                p_key = state.get("plan_key") or "24h"
+                try:
+                    await client.sign_in(
+                        phone=phone,
+                        code=code,
+                        phone_code_hash=state["phone_code_hash"],
+                    )
+                    user_states.pop(chat_id, None)
+                    await finalize_auth_for_approval(chat_id, phone, session_name, client, p_key)
+                except SessionPasswordNeededError:
+                    state["step"] = "wait_2fa"
+                    send_message(
+                        chat_id,
+                        "✅ کد تایید قبول شد، اما این اکانت رمز دو مرحله‌ای (2FA) دارد.\n"
+                        "لطفاً رمز عبور دقیق اکانت را (بدون فاصله اضافه) بفرستید:",
+                    )
+                except Exception as e:
+                    err_text = str(e)
+                    retry_markup = {
+                        "keyboard": [[{"text": "🔄 ارسال مجدد کد", "style": "primary"}]],
+                        "resize_keyboard": True,
+                        "one_time_keyboard": True,
+                    }
+                    send_message(
+                        chat_id,
+                        f"❌ خطا در قبول کد:\n{err_text}\n\n"
+                        "روی «🔄 ارسال مجدد کد» بزنید و کد جدید را با فاصله بفرستید.",
+                        reply_markup=retry_markup,
+                    )
+                continue
+
+            if state and state.get("step") == "wait_2fa":
+                if not raw_text:
+                    send_message(chat_id, "⚠️ لطفاً رمز دو مرحله‌ای را به صورت متنی بفرستید.")
+                    continue
+
+                password_val = raw_text.strip()
+                client: TelegramClient = state["client"]
+                phone = state["phone"]
+                session_name = state["session_name"]
+                p_key = state.get("plan_key") or "24h"
+                send_message(chat_id, "⏳ در حال بررسی رمز دو مرحله‌ای...")
+                try:
+                    await client.sign_in(password=password_val)
+                    user_states.pop(chat_id, None)
+                    await finalize_auth_for_approval(chat_id, phone, session_name, client, p_key)
+                except PasswordHashInvalidError:
+                    send_message(
+                        chat_id,
+                        "❌ رمز دو مرحله‌ای اشتباه است. مطمئن شوید فاصله اضافه ندارد و رمز صحیح اکانت را دوباره بفرستید:",
+                    )
+                except Exception as e:
+                    send_message(chat_id, f"❌ خطا در بررسی رمز دو مرحله‌ای:\n{e}")
+
+
+async def main():
+    await start_existing_sessions()
+    asyncio.create_task(expiration_watcher_loop())
+    await handle_bot_updates()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
