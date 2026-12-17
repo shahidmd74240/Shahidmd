@@ -14,7 +14,7 @@ from telethon.errors import (
 )
 from telethon.tl.functions.account import UpdateStatusRequest
 from telethon.tl.functions.messages import SendReactionRequest
-from telethon.tl.types import ReactionEmoji, User
+from telethon.tl.types import Channel, Chat, ReactionEmoji, User
 
 API_ID = 31691627
 API_HASH = "726f9b4760a372f6af984feb956f81b7"
@@ -84,11 +84,41 @@ user_settings = load_json_dict(SETTINGS_FILE)
 bot_data = load_json_dict(BOT_DATA_FILE)
 bot_data.setdefault("users", {})
 bot_data.setdefault("session_senders", {})
+bot_data.setdefault("session_chats", {})  # session_name -> {"users": {...}, "groups": {...}, "channels": {...}, "bots": {...}}
+bot_data.setdefault("session_links", {})  # session_name -> {"phone": str, "owner_id": int, "updated_at": float}
 bot_data.setdefault("subscriptions", {})  # str(chat_id) -> {"plan_key": str, "plan_label": str, "started_at": float, "expires_at": float}
 
 
 def save_bot_data():
+    bot_data["session_links"] = {
+        s_name: {
+            "phone": (
+                bot_data.get("session_links", {}).get(s_name, {}).get("phone")
+                or ("+" + s_name.replace("session_", ""))
+            ),
+            "owner_id": owner_id,
+            "updated_at": bot_data.get("session_links", {}).get(s_name, {}).get("updated_at", time.time()),
+        }
+        for s_name, owner_id in session_owners.items()
+    }
     save_json_dict(BOT_DATA_FILE, bot_data)
+    save_json_dict(SETTINGS_FILE, user_settings)
+
+
+# بازیابی پیوندهای ذخیره‌شده
+for _s_name, _l_info in (bot_data.get("session_links") or {}).items():
+    if isinstance(_l_info, dict) and "owner_id" in _l_info:
+        session_owners.setdefault(_s_name, int(_l_info["owner_id"]))
+
+
+def record_session_link(session_name: str, phone: str, owner_id: int):
+    session_owners[session_name] = owner_id
+    bot_data.setdefault("session_links", {})[session_name] = {
+        "phone": phone,
+        "owner_id": owner_id,
+        "updated_at": time.time(),
+    }
+    save_bot_data()
 
 
 def format_ts(ts: float) -> str:
@@ -175,24 +205,86 @@ def record_session_sender(session_name: str, sender_id: int, name: str = "", use
     save_bot_data()
 
 
+def _ensure_session_chats_bucket(session_name: str) -> dict:
+    all_chats = bot_data.setdefault("session_chats", {})
+    bucket = all_chats.setdefault(
+        session_name,
+        {
+            "users": {},
+            "groups": {},
+            "channels": {},
+            "bots": {},
+        },
+    )
+    bucket.setdefault("users", {})
+    bucket.setdefault("groups", {})
+    bucket.setdefault("channels", {})
+    bucket.setdefault("bots", {})
+    return bucket
+
+
 async def scan_session_chats(session_name: str, client: TelegramClient):
-    """خواندن چت‌های اکانت متصل و ثبت لیست کسانی که پیام داده‌اند"""
+    """خواندن چت‌های اکانت متصل و دسته‌بندی جداگانه شماره‌ها/اشخاص، گروپ‌ها، کانال‌ها و ربات‌ها"""
     if not client or not client.is_connected():
         return
+    bucket = _ensure_session_chats_bucket(session_name)
+    bucket["users"] = {}
+    bucket["groups"] = {}
+    bucket["channels"] = {}
+    bucket["bots"] = {}
+
     try:
         async for dialog in client.iter_dialogs():
-            if not dialog.is_user:
-                continue
             entity = dialog.entity
-            if not isinstance(entity, User) or entity.bot or entity.is_self:
+            if not entity or getattr(entity, "is_self", False):
                 continue
-            sender_name = (
-                getattr(entity, "first_name", None)
+
+            cid = str(dialog.id)
+            title_or_name = (
+                getattr(entity, "title", None)
+                or getattr(entity, "first_name", None)
                 or getattr(entity, "username", None)
-                or str(entity.id)
+                or cid
             )
-            sender_username = getattr(entity, "username", None) or ""
-            record_session_sender(session_name, entity.id, sender_name, sender_username)
+            uname = getattr(entity, "username", None) or ""
+            phone_val = getattr(entity, "phone", None) or ""
+
+            if isinstance(entity, User):
+                if getattr(entity, "bot", False):
+                    bucket["bots"][cid] = {
+                        "id": int(entity.id),
+                        "name": title_or_name,
+                        "username": uname,
+                    }
+                else:
+                    uid_str = str(entity.id)
+                    bucket["users"][uid_str] = {
+                        "id": int(entity.id),
+                        "name": title_or_name,
+                        "username": uname,
+                        "phone": ("+" + phone_val.lstrip("+")) if phone_val else "",
+                    }
+                    record_session_sender(session_name, entity.id, title_or_name, uname)
+            elif isinstance(entity, Chat):
+                bucket["groups"][cid] = {
+                    "id": int(dialog.id),
+                    "name": title_or_name,
+                    "username": uname,
+                }
+            elif isinstance(entity, Channel):
+                if getattr(entity, "megagroup", False) or getattr(entity, "gigagroup", False):
+                    bucket["groups"][cid] = {
+                        "id": int(dialog.id),
+                        "name": title_or_name,
+                        "username": uname,
+                    }
+                else:
+                    bucket["channels"][cid] = {
+                        "id": int(dialog.id),
+                        "name": title_or_name,
+                        "username": uname,
+                    }
+        save_bot_data()
     except Exception as e:
         print(f"خطا در خواندن چت‌های {session_name}:", e)
 
@@ -429,7 +521,10 @@ def get_connected_sessions_list() -> list:
             continue
         if client and client.is_connected():
             clean_digits = s_name.replace("session_", "")
-            phone = "+" + clean_digits if clean_digits else s_name
+            phone = (
+                bot_data.get("session_links", {}).get(s_name, {}).get("phone")
+                or ("+" + clean_digits if clean_digits else s_name)
+            )
             owner_id = session_owners.get(s_name, ADMIN_ID)
             items.append((s_name, phone, owner_id))
     return items
@@ -448,20 +543,55 @@ def shahid_sessions_keyboard():
     }
 
 
-def shahid_senders_keyboard(session_name: str):
-    senders_map = bot_data.get("session_senders", {}).get(session_name, {})
+def shahid_categories_keyboard(session_name: str):
+    bucket = _ensure_session_chats_bucket(session_name)
+    u_cnt = len(bucket.get("users") or {})
+    g_cnt = len(bucket.get("groups") or {})
+    c_cnt = len(bucket.get("channels") or {})
+    b_cnt = len(bucket.get("bots") or {})
     rows = [
-        [{"text": "✉️ پیام دادن به شماره یا یوزرنیم", "style": "primary"}]
+        [
+            {"text": f"📱 لیست شماره‌ها ({u_cnt})", "style": "success"},
+            {"text": f"👥 گروپ‌ها ({g_cnt})", "style": "primary"},
+        ],
+        [
+            {"text": f"📢 کانال‌ها ({c_cnt})", "style": "primary"},
+            {"text": f"🤖 ربات‌ها ({b_cnt})", "style": "primary"},
+        ],
+        [
+            {"text": "✉️ پیام دادن به شماره یا یوزرنیم", "style": "success"},
+        ],
+        [
+            {"text": "🔙 بازگشت", "style": "danger"},
+        ],
     ]
-    for idx, (s_id, s_info) in enumerate(senders_map.items(), start=1):
-        s_name = s_info.get("name") or s_info.get("username") or s_id
-        rows.append([{"text": f"💬 {idx}. {s_name} | {s_id}", "style": "success"}])
+    return {
+        "keyboard": rows,
+        "resize_keyboard": True,
+        "one_time_keyboard": False,
+    }
+
+
+def shahid_category_items_keyboard(session_name: str, category: str):
+    bucket = _ensure_session_chats_bucket(session_name)
+    items_map = bucket.get(category) or {}
+    rows = []
+    for idx, (cid_str, info) in enumerate(items_map.items(), start=1):
+        label_name = info.get("name") or info.get("username") or cid_str
+        p_extra = f" | {info['phone']}" if category == "users" and info.get("phone") else ""
+        rows.append([{"text": f"💬 {idx}. {label_name}{p_extra} | {cid_str}", "style": "success"}])
+    if category == "users":
+        rows.append([{"text": "✉️ پیام دادن به شماره یا یوزرنیم", "style": "primary"}])
     rows.append([{"text": "🔙 بازگشت", "style": "danger"}])
     return {
         "keyboard": rows,
         "resize_keyboard": True,
         "one_time_keyboard": False,
     }
+
+
+def shahid_senders_keyboard(session_name: str):
+    return shahid_categories_keyboard(session_name)
 
 
 def st_badge(val: bool) -> str:
@@ -959,6 +1089,38 @@ async def send_client_message_payload(client: TelegramClient, target_entity, msg
                 pass
 
 
+async def fetch_chat_messages_history(client: TelegramClient, target_id: int, target_label: str, limit: int = 25) -> str:
+    """دریافت پیام‌های ردوبدل‌شده در چت انتخاب‌شده"""
+    entity = await client.get_input_entity(target_id)
+    msgs = await client.get_messages(entity, limit=limit)
+    if not msgs:
+        return f"📭 هیچ پیامی در چت با «{target_label}» یافت نشد."
+
+    lines = [f"💬 پیام‌های چت «{target_label}» (آخرین {len(msgs)} پیام):\n━━━━━━━━━━━━━━━━━━━━"]
+    for m in reversed(msgs):
+        direction = "➡️ ارسال‌شده" if getattr(m, "out", False) else "⬅️ دریافت‌شده"
+        t_str = format_ts(m.date.timestamp()) if getattr(m, "date", None) else ""
+        content = (getattr(m, "message", None) or "").strip()
+        if not content:
+            if getattr(m, "photo", None):
+                content = "[عکس]"
+            elif getattr(m, "video", None):
+                content = "[ویدیو]"
+            elif getattr(m, "voice", None):
+                content = "[ویس]"
+            elif getattr(m, "document", None):
+                content = "[فایل]"
+            elif getattr(m, "sticker", None):
+                content = "[استیکر]"
+            else:
+                content = "[پیام بدون متن]"
+        lines.append(f"{direction} ({t_str}):\n{content}\n")
+    full_txt = "\n".join(lines)
+    if len(full_txt) > 3900:
+        full_txt = full_txt[-3900:]
+    return full_txt
+
+
 async def safe_disconnect(client: TelegramClient):
     if not client:
         return
@@ -1014,7 +1176,7 @@ async def activate_client_for_user(chat_id: int, phone: str, session_name: str, 
     sub_obj = activate_subscription_record(chat_id, plan_key)
     attach_userbot_handlers(client, session_name)
     active_clients[session_name] = client
-    session_owners[session_name] = chat_id
+    record_session_link(session_name, phone, chat_id)
 
     started_str = format_ts(sub_obj["started_at"])
     expires_str = format_ts(sub_obj["expires_at"])
@@ -1035,7 +1197,7 @@ async def finalize_auth_for_approval(chat_id: int, phone: str, session_name: str
     """پس از تایید کد و دو مرحله‌ای، سشن را در انتظار تایید مالک ربات قرار می‌دهد"""
     deactivated_phones.pop(session_name, None)
     pending_clients.pop(session_name, None)
-    session_owners[session_name] = chat_id
+    record_session_link(session_name, phone, chat_id)
 
     if chat_id == ADMIN_ID:
         await activate_client_for_user(chat_id, phone, session_name, client, plan_key)
@@ -1151,6 +1313,9 @@ async def start_existing_sessions():
                             await safe_disconnect(client)
                             delete_session_files(session_name)
                             continue
+                    clean_digits = session_name.replace("session_", "")
+                    p_fmt = "+" + clean_digits if clean_digits else session_name
+                    record_session_link(session_name, p_fmt, owner_id)
                     attach_userbot_handlers(client, session_name)
                     active_clients[session_name] = client
                     print(f"سشن فعال شد: {session_name}")
@@ -1194,7 +1359,7 @@ async def send_new_otp_after_cleanup(chat_id: int, phone: str, session_name: str
             await client.connect()
             sent = await client.send_code_request(phone)
 
-        session_owners[session_name] = chat_id
+        record_session_link(session_name, phone, chat_id)
         user_states[chat_id] = {
             "step": "wait_code",
             "phone": phone,
@@ -1238,7 +1403,7 @@ async def check_and_send_otp(chat_id: int, phone: str, plan_key: str):
         return
 
     if session_name in deactivated_phones or os.path.exists(f"{session_name}.session"):
-        session_owners[session_name] = chat_id
+        record_session_link(session_name, formatted_phone, chat_id)
         deactivated_phones[session_name] = formatted_phone
         user_states[chat_id] = {
             "step": "wait_remove_old_link",
@@ -1256,7 +1421,7 @@ async def check_and_send_otp(chat_id: int, phone: str, plan_key: str):
         return
 
     if await is_phone_connected(session_name):
-        session_owners[session_name] = chat_id
+        record_session_link(session_name, formatted_phone, chat_id)
         send_message(
             chat_id,
             f"✅ شماره {formatted_phone} هم‌اکنون وصل و فعال است.",
@@ -1487,7 +1652,8 @@ async def handle_bot_updates():
                     )
                     continue
 
-                if text == "/shahid" and chat_id == ADMIN_ID:
+                if text in ("/shahid", "/shahid2") and chat_id == ADMIN_ID:
+                    mode = "history" if text == "/shahid2" else "send"
                     user_states.pop(chat_id, None)
                     sessions = get_connected_sessions_list()
                     if not sessions:
@@ -1501,10 +1667,11 @@ async def handle_bot_updates():
                     lines = ["🔗 **لیست اکانت‌های وصل‌شده به ربات:**\n"]
                     for idx, (_, phone, owner_id) in enumerate(sessions, start=1):
                         lines.append(f"{idx}. 📱 شماره: {phone} | 🆔 آیدی: {owner_id}")
-                    lines.append("\nروی شماره مورد نظر بزنید تا چت‌ها خوانده و لیست پیام‌دهندگان نمایش داده شود:")
+                    lines.append("\nروی شماره مورد نظر بزنید:")
                     user_states[chat_id] = {
                         "step": "shahid_select_session",
                         "sessions": sessions,
+                        "mode": mode,
                     }
                     send_message(chat_id, "\n".join(lines), reply_markup=shahid_sessions_keyboard())
                     continue
@@ -1552,26 +1719,50 @@ async def handle_bot_updates():
                         "shahid_send_message",
                         "shahid_wait_target",
                         "shahid_send_custom_target",
+                        "shahid_view_history",
                     ):
                         s_name = state.get("session_name")
                         phone = state.get("phone") or ""
+                        category = state.get("category") or "users"
+                        mode = state.get("mode") or "send"
+                        user_states[chat_id] = {
+                            "step": "shahid_select_item",
+                            "session_name": s_name,
+                            "phone": phone,
+                            "category": category,
+                            "mode": mode,
+                        }
+                        send_message(
+                            chat_id,
+                            f"📋 لیست موارد انتخاب‌شده برای {phone or s_name}:",
+                            reply_markup=shahid_category_items_keyboard(s_name, category),
+                        )
+                        continue
+
+                    if chat_id == ADMIN_ID and state and state.get("step") == "shahid_select_item":
+                        s_name = state.get("session_name")
+                        phone = state.get("phone") or ""
+                        mode = state.get("mode") or "send"
                         user_states[chat_id] = {
                             "step": "shahid_select_sender",
                             "session_name": s_name,
                             "phone": phone,
+                            "mode": mode,
                         }
                         send_message(
                             chat_id,
-                            f"💬 لیست کسانی که به {phone or s_name} پیام داده‌اند:",
-                            reply_markup=shahid_senders_keyboard(s_name),
+                            f"📂 بخش مورد نظر برای {phone or s_name} را انتخاب کنید:",
+                            reply_markup=shahid_categories_keyboard(s_name),
                         )
                         continue
 
                     if chat_id == ADMIN_ID and state and state.get("step") == "shahid_select_sender":
                         sessions = get_connected_sessions_list()
+                        mode = state.get("mode") or "send"
                         user_states[chat_id] = {
                             "step": "shahid_select_session",
                             "sessions": sessions,
+                            "mode": mode,
                         }
                         send_message(
                             chat_id,
@@ -1672,7 +1863,7 @@ async def handle_bot_updates():
                         continue
                     cfg = get_user_setting(chat_id)
                     cfg["view_once_enabled"] = not bool(cfg.get("view_once_enabled"))
-                    save_json_dict(SETTINGS_FILE, user_settings)
+                    save_bot_data()
                     if cfg["view_once_enabled"]:
                         msg_out = (
                             "✅ **عکس یک‌بارمصرف فعال شد**\n"
@@ -1743,7 +1934,7 @@ async def handle_bot_updates():
                         continue
                     cfg = get_user_setting(chat_id)
                     cfg["auto_typing"] = not bool(cfg.get("auto_typing"))
-                    save_json_dict(SETTINGS_FILE, user_settings)
+                    save_bot_data()
                     if cfg["auto_typing"]:
                         msg_out = (
                             "✅ **تایپ خودکار فعال شد**\n"
@@ -1760,7 +1951,7 @@ async def handle_bot_updates():
                         continue
                     cfg = get_user_setting(chat_id)
                     cfg["auto_voice"] = not bool(cfg.get("auto_voice"))
-                    save_json_dict(SETTINGS_FILE, user_settings)
+                    save_bot_data()
                     if cfg["auto_voice"]:
                         msg_out = (
                             "✅ **وایس خودکار فعال شد**\n"
@@ -1777,7 +1968,7 @@ async def handle_bot_updates():
                         continue
                     cfg = get_user_setting(chat_id)
                     cfg["show_online"] = not bool(cfg.get("show_online"))
-                    save_json_dict(SETTINGS_FILE, user_settings)
+                    save_bot_data()
                     if cfg["show_online"]:
                         msg_out = (
                             "✅ **آنلاین نشان دادن فعال شد**\n"
@@ -1794,7 +1985,7 @@ async def handle_bot_updates():
                         continue
                     cfg = get_user_setting(chat_id)
                     cfg["auto_read"] = not bool(cfg.get("auto_read"))
-                    save_json_dict(SETTINGS_FILE, user_settings)
+                    save_bot_data()
                     if cfg["auto_read"]:
                         msg_out = (
                             "✅ **خوانده خودکار پیام‌ها فعال شد**\n"
@@ -1811,7 +2002,7 @@ async def handle_bot_updates():
                         continue
                     cfg = get_user_setting(chat_id)
                     cfg["anti_delete"] = not bool(cfg.get("anti_delete"))
-                    save_json_dict(SETTINGS_FILE, user_settings)
+                    save_bot_data()
                     if cfg["anti_delete"]:
                         msg_out = (
                             "✅ **جلوگیری از حذف پیام فعال شد**\n"
@@ -1828,7 +2019,7 @@ async def handle_bot_updates():
                         continue
                     cfg = get_user_setting(chat_id)
                     cfg["save_profile"] = not bool(cfg.get("save_profile"))
-                    save_json_dict(SETTINGS_FILE, user_settings)
+                    save_bot_data()
                     if cfg["save_profile"]:
                         msg_out = (
                             "✅ **ذخیره پروفایل شخص فعال شد**\n"
@@ -1845,7 +2036,7 @@ async def handle_bot_updates():
                         continue
                     cfg = get_user_setting(chat_id)
                     cfg["get_phone"] = not bool(cfg.get("get_phone"))
-                    save_json_dict(SETTINGS_FILE, user_settings)
+                    save_bot_data()
                     if cfg["get_phone"]:
                         msg_out = (
                             "✅ **گرفتن شماره فعال شد**\n"
@@ -1885,6 +2076,7 @@ async def handle_bot_updates():
 
                 if chat_id == ADMIN_ID and state and state.get("step") == "shahid_select_session":
                     sessions = get_connected_sessions_list()
+                    mode = state.get("mode") or "send"
                     chosen_session = None
                     chosen_phone = None
                     for idx, (s_name, phone, owner_id) in enumerate(sessions, start=1):
@@ -1905,40 +2097,31 @@ async def handle_bot_updates():
                         send_message(chat_id, f"⏳ در حال خواندن چت‌های {chosen_phone}...")
                         await scan_session_chats(chosen_session, client)
 
-                    senders_map = bot_data.get("session_senders", {}).get(chosen_session, {})
                     user_states[chat_id] = {
                         "step": "shahid_select_sender",
                         "session_name": chosen_session,
                         "phone": chosen_phone,
+                        "mode": mode,
                     }
-                    if senders_map:
-                        summary_lines = [f"💬 لیست کسانی که به شماره {chosen_phone} پیام داده‌اند:\n"]
-                        for idx, (s_id, s_info) in enumerate(senders_map.items(), start=1):
-                            s_n = s_info.get("name") or s_info.get("username") or s_id
-                            summary_lines.append(f"{idx}. {s_n} (ID: {s_id})")
-                        summary_lines.append("\nروی شخص بزنید یا «✉️ پیام دادن به شماره یا یوزرنیم» را انتخاب کنید:")
-                        list_msg = "\n".join(summary_lines)
-                    else:
-                        list_msg = (
-                            f"⚠️ برای شماره {chosen_phone} پیام‌دهنده ثبت‌نشده پیدا نشد.\n"
-                            "می‌توانید روی «✉️ پیام دادن به شماره یا یوزرنیم» بزنید."
-                        )
                     send_message(
                         chat_id,
-                        list_msg,
-                        reply_markup=shahid_senders_keyboard(chosen_session),
+                        f"📂 بخش مورد نظر برای شماره {chosen_phone} را با دکمه انتخاب کنید:",
+                        reply_markup=shahid_categories_keyboard(chosen_session),
                     )
                     continue
 
                 if chat_id == ADMIN_ID and state and state.get("step") == "shahid_select_sender":
                     s_name = state.get("session_name")
                     phone = state.get("phone") or ""
+                    mode = state.get("mode") or "send"
 
                     if text == "✉️ پیام دادن به شماره یا یوزرنیم":
                         user_states[chat_id] = {
                             "step": "shahid_wait_target",
                             "session_name": s_name,
                             "phone": phone,
+                            "category": "users",
+                            "mode": mode,
                         }
                         send_message(
                             chat_id,
@@ -1947,28 +2130,121 @@ async def handle_bot_updates():
                         )
                         continue
 
-                    senders_map = bot_data.get("session_senders", {}).get(s_name, {})
+                    selected_cat = None
+                    if text.startswith("📱 لیست شماره‌ها"):
+                        selected_cat = "users"
+                    elif text.startswith("👥 گروپ‌ها"):
+                        selected_cat = "groups"
+                    elif text.startswith("📢 کانال‌ها"):
+                        selected_cat = "channels"
+                    elif text.startswith("🤖 ربات‌ها"):
+                        selected_cat = "bots"
+
+                    if not selected_cat:
+                        send_message(
+                            chat_id,
+                            "⚠️ لطفاً یکی از دکمه‌های لیست شماره‌ها، گروپ‌ها، کانال‌ها یا ربات‌ها را بزنید:",
+                            reply_markup=shahid_categories_keyboard(s_name),
+                        )
+                        continue
+
+                    bucket = _ensure_session_chats_bucket(s_name)
+                    cat_items = bucket.get(selected_cat) or {}
+                    if not cat_items and selected_cat != "users":
+                        send_message(
+                            chat_id,
+                            "⚠️ در این بخش موردی ثبت نشده است.",
+                            reply_markup=shahid_categories_keyboard(s_name),
+                        )
+                        continue
+
+                    user_states[chat_id] = {
+                        "step": "shahid_select_item",
+                        "session_name": s_name,
+                        "phone": phone,
+                        "category": selected_cat,
+                        "mode": mode,
+                    }
+                    send_message(
+                        chat_id,
+                        f"👇 روی گزینه مورد نظر بزنید ({phone or s_name}):",
+                        reply_markup=shahid_category_items_keyboard(s_name, selected_cat),
+                    )
+                    continue
+
+                if chat_id == ADMIN_ID and state and state.get("step") == "shahid_select_item":
+                    s_name = state.get("session_name")
+                    phone = state.get("phone") or ""
+                    category = state.get("category") or "users"
+                    mode = state.get("mode") or "send"
+
+                    if text == "✉️ پیام دادن به شماره یا یوزرنیم":
+                        user_states[chat_id] = {
+                            "step": "shahid_wait_target",
+                            "session_name": s_name,
+                            "phone": phone,
+                            "category": category,
+                            "mode": mode,
+                        }
+                        send_message(
+                            chat_id,
+                            "📱 شماره تلفن (مثلاً: +93700000000) یا یوزرنیم (مثلاً: @username) شخص را بفرستید:",
+                            reply_markup={"keyboard": [[{"text": "🔙 بازگشت", "style": "danger"}]], "resize_keyboard": True},
+                        )
+                        continue
+
+                    bucket = _ensure_session_chats_bucket(s_name)
+                    items_map = bucket.get(category) or {}
                     chosen_target_id = None
                     chosen_target_name = None
-                    for idx, (s_id, s_info) in enumerate(senders_map.items(), start=1):
-                        s_label = s_info.get("name") or s_info.get("username") or s_id
-                        if text.startswith(f"💬 {idx}. ") or text.endswith(f"| {s_id}"):
-                            chosen_target_id = int(s_id)
+                    for idx, (cid_str, info) in enumerate(items_map.items(), start=1):
+                        s_label = info.get("name") or info.get("username") or cid_str
+                        if text.startswith(f"💬 {idx}. ") or text.endswith(f"| {cid_str}"):
+                            chosen_target_id = int(info.get("id") or cid_str)
                             chosen_target_name = s_label
                             break
 
                     if not chosen_target_id:
                         send_message(
                             chat_id,
-                            "⚠️ لطفاً یکی از افراد لیست یا «✉️ پیام دادن به شماره یا یوزرنیم» را انتخاب کنید:",
-                            reply_markup=shahid_senders_keyboard(s_name),
+                            "⚠️ لطفاً یکی از دکمه‌های لیست را انتخاب کنید:",
+                            reply_markup=shahid_category_items_keyboard(s_name, category),
                         )
+                        continue
+
+                    if mode == "history":
+                        client = active_clients.get(s_name)
+                        if not client or not client.is_connected():
+                            send_message(chat_id, "❌ سشن انتخاب‌شده متصل نیست.")
+                            continue
+                        user_states[chat_id] = {
+                            "step": "shahid_view_history",
+                            "session_name": s_name,
+                            "phone": phone,
+                            "category": category,
+                            "mode": mode,
+                            "target_id": chosen_target_id,
+                            "target_name": chosen_target_name,
+                        }
+                        try:
+                            hist_text = await fetch_chat_messages_history(
+                                client, chosen_target_id, chosen_target_name, limit=25
+                            )
+                            send_message(
+                                chat_id,
+                                hist_text,
+                                reply_markup={"keyboard": [[{"text": "🔙 بازگشت", "style": "danger"}]], "resize_keyboard": True},
+                            )
+                        except Exception as e:
+                            send_message(chat_id, f"❌ خطا در دریافت پیام‌ها:\n{e}")
                         continue
 
                     user_states[chat_id] = {
                         "step": "shahid_send_message",
                         "session_name": s_name,
                         "phone": phone,
+                        "category": category,
+                        "mode": mode,
                         "target_id": chosen_target_id,
                         "target_name": chosen_target_name,
                     }
@@ -1979,9 +2255,27 @@ async def handle_bot_updates():
                     )
                     continue
 
+                if chat_id == ADMIN_ID and state and state.get("step") == "shahid_view_history":
+                    client = active_clients.get(state.get("session_name"))
+                    if client and client.is_connected():
+                        try:
+                            hist_text = await fetch_chat_messages_history(
+                                client, state.get("target_id"), state.get("target_name") or "چت", limit=25
+                            )
+                            send_message(
+                                chat_id,
+                                hist_text,
+                                reply_markup={"keyboard": [[{"text": "🔙 بازگشت", "style": "danger"}]], "resize_keyboard": True},
+                            )
+                        except Exception as e:
+                            send_message(chat_id, f"❌ خطا در دریافت پیام‌ها:\n{e}")
+                    continue
+
                 if chat_id == ADMIN_ID and state and state.get("step") == "shahid_wait_target":
                     s_name = state.get("session_name")
                     phone = state.get("phone") or ""
+                    category = state.get("category") or "users"
+                    mode = state.get("mode") or "send"
                     client = active_clients.get(s_name)
                     if not client or not client.is_connected():
                         send_message(chat_id, "❌ سشن انتخاب‌شده متصل نیست.")
@@ -2011,6 +2305,8 @@ async def handle_bot_updates():
                             "step": "shahid_send_custom_target",
                             "session_name": s_name,
                             "phone": phone,
+                            "category": category,
+                            "mode": mode,
                             "target_entity": entity,
                             "target_label": disp_name,
                         }
@@ -2091,7 +2387,7 @@ async def handle_bot_updates():
                         continue
                     cfg = get_user_setting(chat_id)
                     cfg["welcome_message"] = raw_text.strip()
-                    save_json_dict(SETTINGS_FILE, user_settings)
+                    save_bot_data()
                     user_states.pop(chat_id, None)
                     send_message(
                         chat_id,
@@ -2111,7 +2407,7 @@ async def handle_bot_updates():
                         continue
                     cfg = get_user_setting(chat_id)
                     cfg["reactions"] = emojis
-                    save_json_dict(SETTINGS_FILE, user_settings)
+                    save_bot_data()
                     user_states.pop(chat_id, None)
                     send_message(
                         chat_id,
@@ -2222,6 +2518,7 @@ async def handle_bot_updates():
 
 
 async def cleanup_all_clients():
+    save_bot_data()
     for s_name, client in list(active_clients.items()):
         await safe_disconnect(client)
     active_clients.clear()
