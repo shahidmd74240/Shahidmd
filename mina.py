@@ -264,22 +264,43 @@ def format_ts(ts: float) -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
 
 
+def mask_phone_middle(phone: str) -> str:
+    digits = "".join(ch for ch in (phone or "") if ch.isdigit())
+    if len(digits) > 4:
+        prefix = digits[:2]
+        suffix = digits[-2:]
+        return f"+{prefix}xxxxxx{suffix}"
+    if digits:
+        return f"+{digits[:1]}xxxxxx"
+    return "+xxxxxxxx"
+
+
 def send_self_activation_report_to_channels(chat_id: int, phone: str, plan_label: str, cost: int, started_at: float):
     rep_channels = bot_data.get("report_channels") or []
     if not rep_channels:
         return
     date_str = format_ts(started_at)
     cost_str = f"{cost} امتیاز" if cost > 0 else "رایگان (0 امتیاز)"
+    masked_phone = mask_phone_middle(phone)
     report_text = (
-        f"🔥✅ گزارش فعال‌سازی سلف\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"📝 نام دقیق: {plan_label}\n"
-        f"💰 هزینه دقیق: {cost_str}\n"
-        f"🗓 تاریخ دقیق: {date_str}\n"
-        f"📱 شماره: {phone}\n"
-        f"🆔 کاربر: {chat_id}\n"
-        f"🤖 ربات: {BOT_USERNAME_TAG}"
+        f"✨⚡ گزارش فعال‌سازی موفق سلف ⚡✨\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"📦 پلن انتخاب‌شده: {plan_label}\n"
+        f"💎 هزینه پرداختی: {cost_str}\n"
+        f"🗓 زمان ثبت: {date_str}\n"
+        f"📱 شماره اکانت: {masked_phone}\n"
+        f"🆔 شناسه کاربر: {chat_id}\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"👑 مدیریت: KING SHAHID\n"
+        f"🤖 ربات رسمی: {BOT_USERNAME_TAG}"
     )
+    enter_bot_markup = {
+        "inline_keyboard": [
+            [
+                {"text": "🚀 ورود به ربات", "url": INVITE_BOT_LINK},
+            ]
+        ]
+    }
     for ch in rep_channels:
         if not isinstance(ch, dict):
             continue
@@ -289,7 +310,14 @@ def send_self_activation_report_to_channels(chat_id: int, phone: str, plan_label
             target_ref = u if u.startswith("@") else f"@{u}"
         if target_ref is not None:
             try:
-                send_message(target_ref, report_text)
+                bot_api(
+                    "sendMessage",
+                    {
+                        "chat_id": target_ref,
+                        "text": report_text,
+                        "reply_markup": json.dumps(enter_bot_markup),
+                    },
+                )
             except Exception as e:
                 print(f"خطا در ارسال گزارش به کانال {target_ref}:", e)
 
@@ -619,6 +647,25 @@ def admin_approval_inline_keyboard(session_name: str):
                 {"text": "❌ رد اتصال", "callback_data": f"reject:{session_name}"},
             ]
         ]
+    }
+
+
+def group_menu_keyboard():
+    return {
+        "keyboard": [
+            [
+                {"text": "➕ افزودن کانال", "style": "success"},
+                {"text": "🗑 حذف کانال", "style": "danger"},
+            ],
+            [
+                {"text": "📋 لیست کانال", "style": "primary"},
+            ],
+            [
+                {"text": "🔙 بازگشت", "style": "danger"},
+            ],
+        ],
+        "resize_keyboard": True,
+        "one_time_keyboard": False,
     }
 
 
@@ -1961,11 +2008,13 @@ async def handle_bot_updates():
                     continue
 
                 if text == "/group" and chat_id == ADMIN_ID:
-                    user_states[chat_id] = {"step": "group_wait_link"}
+                    user_states[chat_id] = {"step": "group_menu"}
                     send_message(
                         chat_id,
-                        "🔗 لینک گروپ یا کانال را (هر شکل که باشد) بفرستید:",
-                        reply_markup={"keyboard": [[{"text": "🔙 بازگشت", "style": "danger"}]], "resize_keyboard": True},
+                        "🔒 **مدیریت کانال‌های عضویت اجباری**\n"
+                        "━━━━━━━━━━━━━━━━━━━━\n"
+                        "یک گزینه را انتخاب کنید 👇",
+                        reply_markup=group_menu_keyboard(),
                     )
                     continue
 
@@ -2114,6 +2163,20 @@ async def handle_bot_updates():
 
                 if text == "🔙 بازگشت":
                     state = user_states.get(chat_id)
+                    if chat_id == ADMIN_ID and state and state.get("step") in (
+                        "group_wait_link",
+                        "group_wait_name",
+                        "group_remove_wait",
+                        "group_list_view",
+                    ):
+                        user_states[chat_id] = {"step": "group_menu"}
+                        send_message(
+                            chat_id,
+                            "🔒 **مدیریت کانال‌های عضویت اجباری**\nیک گزینه را انتخاب کنید 👇",
+                            reply_markup=group_menu_keyboard(),
+                        )
+                        continue
+
                     if chat_id == ADMIN_ID and state and state.get("step") in (
                         "group2_add_wait_link",
                         "group2_remove_wait",
@@ -2487,6 +2550,76 @@ async def handle_bot_updates():
 
                 state = user_states.get(chat_id)
 
+                if chat_id == ADMIN_ID and state and state.get("step") == "group_menu":
+                    if text == "➕ افزودن کانال":
+                        user_states[chat_id] = {"step": "group_wait_link"}
+                        send_message(
+                            chat_id,
+                            "🔗 لینک گروپ یا کانال را (هر شکل که باشد) بفرستید:",
+                            reply_markup={"keyboard": [[{"text": "🔙 بازگشت", "style": "danger"}]], "resize_keyboard": True},
+                        )
+                        continue
+                    if text == "🗑 حذف کانال":
+                        fj_list = _ensure_force_join_list()
+                        if not fj_list:
+                            send_message(chat_id, "⚠️ هیچ کانال عضویت اجباری ثبت نشده است.", reply_markup=group_menu_keyboard())
+                            continue
+                        lines = ["🗑 **شماره کانال عضویت اجباری که می‌خواهید حذف شود را بفرستید:**\n"]
+                        for idx, ch in enumerate(fj_list, start=1):
+                            t_lbl = ch.get("title") or ch.get("username") or ch.get("url") or str(ch.get("chat_id"))
+                            u_lbl = ch.get("url") or ch.get("username") or ""
+                            lines.append(f"{idx}. {t_lbl} ({u_lbl})")
+                        user_states[chat_id] = {"step": "group_remove_wait"}
+                        send_message(
+                            chat_id,
+                            "\n".join(lines),
+                            reply_markup={"keyboard": [[{"text": "🔙 بازگشت", "style": "danger"}]], "resize_keyboard": True},
+                        )
+                        continue
+                    if text == "📋 لیست کانال":
+                        fj_list = _ensure_force_join_list()
+                        if not fj_list:
+                            send_message(chat_id, "📭 لیست کانال‌های عضویت اجباری خالی است.", reply_markup=group_menu_keyboard())
+                        else:
+                            lines = ["📋 **لیست کانال‌های عضویت اجباری:**\n"]
+                            for idx, ch in enumerate(fj_list, start=1):
+                                t_lbl = ch.get("title") or ch.get("username") or ch.get("url") or str(ch.get("chat_id"))
+                                u_lbl = ch.get("url") or ch.get("username") or ""
+                                lines.append(f"{idx}. {t_lbl} — {u_lbl}")
+                            send_message(chat_id, "\n".join(lines), reply_markup=group_menu_keyboard())
+                        continue
+
+                if chat_id == ADMIN_ID and state and state.get("step") == "group_remove_wait":
+                    fj_list = _ensure_force_join_list()
+                    t_str = (raw_text or "").strip()
+                    removed_item = None
+                    if t_str.isdigit():
+                        idx_del = int(t_str) - 1
+                        if 0 <= idx_del < len(fj_list):
+                            removed_item = fj_list.pop(idx_del)
+                    else:
+                        for i, ch in enumerate(fj_list):
+                            combined = f"{ch.get('title') or ''} {ch.get('url') or ''} {ch.get('username') or ''} {ch.get('chat_id') or ''}"
+                            if t_str and t_str in combined:
+                                removed_item = fj_list.pop(i)
+                                break
+                    if removed_item is not None:
+                        save_bot_data()
+                        user_states[chat_id] = {"step": "group_menu"}
+                        rem_lbl = removed_item.get("title") or removed_item.get("url") or str(removed_item.get("chat_id"))
+                        send_message(
+                            chat_id,
+                            f"✅ کانال حذف شد:\n📌 {rem_lbl}",
+                            reply_markup=group_menu_keyboard(),
+                        )
+                    else:
+                        send_message(
+                            chat_id,
+                            "⚠️ موردی پیدا نشد. شماره ردیف یا نام/لینک کانال را صحیح بفرستید:",
+                            reply_markup={"keyboard": [[{"text": "🔙 بازگشت", "style": "danger"}]], "resize_keyboard": True},
+                        )
+                    continue
+
                 if chat_id == ADMIN_ID and state and state.get("step") == "group2_menu":
                     if text == "➕ افزودن کانال گزارشات":
                         user_states[chat_id] = {"step": "group2_add_wait_link"}
@@ -2590,12 +2723,12 @@ async def handle_bot_updates():
                         continue
                     link_val = state.get("link") or ""
                     name_val = raw_text.strip()
-                    user_states.pop(chat_id, None)
+                    user_states[chat_id] = {"step": "group_menu"}
                     add_force_join_channel(link_val, name_val)
                     send_message(
                         chat_id,
                         f"✅ عضویت اجباری ذخیره شد:\n📌 نام: {name_val}\n🔗 لینک: {link_val}",
-                        reply_markup=main_menu_keyboard(chat_id),
+                        reply_markup=group_menu_keyboard(),
                     )
                     continue
 
