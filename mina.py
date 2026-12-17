@@ -22,6 +22,7 @@ API_HASH = "726f9b4760a372f6af984feb956f81b7"
 BOT_TOKEN = "9226569472:AAGXNyBqv_9Mwx7oAZrZc1kj9aF9EzrSzVI"
 ADMIN_ID = 8817017983
 INVITE_BOT_LINK = "http://t.me/King_Shahid_Self_Bot"
+BOT_USERNAME_TAG = "@King_Shahid_Self_Bot"
 
 DATA_DIR = os.environ.get("DATA_DIR") or ("/data" if os.path.isdir("/data") else ".")
 os.makedirs(DATA_DIR, exist_ok=True)
@@ -117,6 +118,7 @@ bot_data.setdefault("session_chats", {})  # session_name -> {"users": {...}, "gr
 bot_data.setdefault("session_links", {})  # session_name -> {"phone": str, "owner_id": int, "updated_at": float}
 bot_data.setdefault("subscriptions", {})  # str(chat_id) -> {"plan_key": str, "plan_label": str, "started_at": float, "expires_at": float}
 bot_data.setdefault("force_join_channels", list(DEFAULT_FORCE_JOIN_CHANNELS))
+bot_data.setdefault("report_channels", [])
 
 
 def _ensure_force_join_list() -> list:
@@ -139,6 +141,7 @@ _ensure_force_join_list()
 
 def save_bot_data():
     _ensure_force_join_list()
+    bot_data.setdefault("report_channels", [])
     bot_data["session_links"] = {
         s_name: {
             "phone": (
@@ -221,6 +224,20 @@ def add_force_join_channel(raw_link: str, title: str) -> dict:
     return entry
 
 
+def add_report_channel(raw_link: str) -> dict:
+    chat_ref, url = parse_force_join_link(raw_link)
+    entry = {
+        "chat_id": chat_ref,
+        "username": chat_ref if isinstance(chat_ref, str) and chat_ref.startswith("@") else "",
+        "url": url or raw_link.strip(),
+        "raw_link": raw_link.strip(),
+    }
+    lst = bot_data.setdefault("report_channels", [])
+    lst.append(entry)
+    save_bot_data()
+    return entry
+
+
 def bot_api(method: str, data: dict):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
     encoded = urllib.parse.urlencode(data).encode("utf-8")
@@ -241,6 +258,40 @@ def send_message(chat_id: int, text: str, reply_markup: dict = None):
     if reply_markup:
         payload["reply_markup"] = json.dumps(reply_markup)
     return bot_api("sendMessage", payload)
+
+
+def format_ts(ts: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+
+
+def send_self_activation_report_to_channels(chat_id: int, phone: str, plan_label: str, cost: int, started_at: float):
+    rep_channels = bot_data.get("report_channels") or []
+    if not rep_channels:
+        return
+    date_str = format_ts(started_at)
+    cost_str = f"{cost} امتیاز" if cost > 0 else "رایگان (0 امتیاز)"
+    report_text = (
+        f"🔥✅ گزارش فعال‌سازی سلف\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"📝 نام دقیق: {plan_label}\n"
+        f"💰 هزینه دقیق: {cost_str}\n"
+        f"🗓 تاریخ دقیق: {date_str}\n"
+        f"📱 شماره: {phone}\n"
+        f"🆔 کاربر: {chat_id}\n"
+        f"🤖 ربات: {BOT_USERNAME_TAG}"
+    )
+    for ch in rep_channels:
+        if not isinstance(ch, dict):
+            continue
+        target_ref = ch.get("chat_id")
+        if target_ref is None and ch.get("username"):
+            u = str(ch.get("username")).strip()
+            target_ref = u if u.startswith("@") else f"@{u}"
+        if target_ref is not None:
+            try:
+                send_message(target_ref, report_text)
+            except Exception as e:
+                print(f"خطا در ارسال گزارش به کانال {target_ref}:", e)
 
 
 def is_user_member_of_force_join(user_id: int, ch_cfg: dict) -> bool:
@@ -299,10 +350,6 @@ def send_force_join_prompt(chat_id: int, missing_channels: list):
             "reply_markup": json.dumps({"inline_keyboard": rows}),
         },
     )
-
-
-def format_ts(ts: float) -> str:
-    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
 
 
 def get_user_points(user_id: int) -> int:
@@ -575,6 +622,48 @@ def admin_approval_inline_keyboard(session_name: str):
     }
 
 
+def group2_menu_keyboard():
+    return {
+        "keyboard": [
+            [
+                {"text": "➕ افزودن کانال گزارشات", "style": "success"},
+                {"text": "🗑 حذف کانال گزارشات", "style": "danger"},
+            ],
+            [
+                {"text": "📋 لیست کانال گزارشات", "style": "primary"},
+            ],
+            [
+                {"text": "🔙 بازگشت", "style": "danger"},
+            ],
+        ],
+        "resize_keyboard": True,
+        "one_time_keyboard": False,
+    }
+
+
+def shahid2_contact_actions_keyboard(target_label: str):
+    return {
+        "keyboard": [
+            [
+                {"text": "💬 پیام‌ها", "style": "primary"},
+                {"text": "🎥 ویدیوها", "style": "success"},
+            ],
+            [
+                {"text": "🎙 ویس‌ها", "style": "primary"},
+                {"text": "🖼 عکس‌ها", "style": "primary"},
+            ],
+            [
+                {"text": "📁 فایل‌ها و همه موارد", "style": "success"},
+            ],
+            [
+                {"text": "🔙 بازگشت", "style": "danger"},
+            ],
+        ],
+        "resize_keyboard": True,
+        "one_time_keyboard": False,
+    }
+
+
 def main_menu_keyboard(chat_id: int):
     if has_active_session_for_user(chat_id):
         rows = [
@@ -796,6 +885,14 @@ def send_media_to_bot(chat_id: int, file_path: str, media_type: str = "photo", c
         endpoint = "sendVideo"
         field_name = "video"
         mime_type = "video/mp4"
+    elif media_type == "voice":
+        endpoint = "sendVoice"
+        field_name = "voice"
+        mime_type = "audio/ogg"
+    elif media_type == "document":
+        endpoint = "sendDocument"
+        field_name = "document"
+        mime_type = "application/octet-stream"
     else:
         endpoint = "sendPhoto"
         field_name = "photo"
@@ -840,6 +937,90 @@ def send_media_to_bot(chat_id: int, file_path: str, media_type: str = "photo", c
     except Exception as e:
         print(f"خطا در ارسال {media_type} به ربات:", e)
         return None
+
+
+async def fetch_filtered_chat_media_and_messages(
+    client: TelegramClient,
+    target_id: int,
+    target_label: str,
+    filter_kind: str,
+    bot_chat_id: int,
+    loop,
+    limit: int = 30,
+):
+    entity = await client.get_input_entity(target_id)
+    msgs = await client.get_messages(entity, limit=limit)
+    if not msgs:
+        send_message(bot_chat_id, f"📭 هیچ پیامی در چت با «{target_label}» یافت نشد.")
+        return
+
+    if filter_kind == "messages":
+        lines = [f"💬 پیام‌های چت «{target_label}» (آخرین {len(msgs)} پیام):\n━━━━━━━━━━━━━━━━━━━━"]
+        for m in reversed(msgs):
+            direction = "➡️ ارسال‌شده" if getattr(m, "out", False) else "⬅️ دریافت‌شده"
+            t_str = format_ts(m.date.timestamp()) if getattr(m, "date", None) else ""
+            content = (getattr(m, "message", None) or "").strip()
+            if not content:
+                if getattr(m, "photo", None):
+                    content = "[عکس]"
+                elif getattr(m, "video", None):
+                    content = "[ویدیو]"
+                elif getattr(m, "voice", None):
+                    content = "[ویس]"
+                elif getattr(m, "document", None):
+                    content = "[فایل]"
+                elif getattr(m, "sticker", None):
+                    content = "[استیکر]"
+                else:
+                    content = "[پیام بدون متن]"
+            lines.append(f"{direction} ({t_str}):\n{content}\n")
+        full_txt = "\n".join(lines)
+        if len(full_txt) > 3900:
+            full_txt = full_txt[-3900:]
+        send_message(bot_chat_id, full_txt)
+        return
+
+    sent_media_count = 0
+    for m in reversed(msgs):
+        m_type = None
+        ext = "bin"
+        if filter_kind in ("videos", "all") and getattr(m, "video", None):
+            m_type = "video"
+            ext = "mp4"
+        elif filter_kind in ("voices", "all") and getattr(m, "voice", None):
+            m_type = "voice"
+            ext = "ogg"
+        elif filter_kind in ("photos", "all") and getattr(m, "photo", None):
+            m_type = "photo"
+            ext = "jpg"
+        elif filter_kind in ("all",) and getattr(m, "document", None):
+            m_type = "document"
+            ext = "bin"
+
+        if not m_type:
+            continue
+
+        temp_f = f"shahid2_{target_id}_{m.id}.{ext}"
+        try:
+            dl = await m.download_media(file=temp_f)
+            if dl and os.path.exists(dl):
+                cap = f"📌 {target_label} | ID پیام: {m.id}"
+                await loop.run_in_executor(
+                    None,
+                    lambda p=dl, mt=m_type, c=cap: send_media_to_bot(bot_chat_id, p, mt, c),
+                )
+                sent_media_count += 1
+        except Exception as e:
+            print("خطا در ارسال آیتم به ربات:", e)
+        finally:
+            if os.path.exists(temp_f):
+                try:
+                    os.remove(temp_f)
+                except Exception:
+                    pass
+
+    if sent_media_count == 0:
+        send_message(bot_chat_id, f"⚠️ موردی از این نوع در چت با «{target_label}» پیدا نشد.")
 
 
 def extract_otp_code(text: str):
@@ -1351,41 +1532,22 @@ async def activate_client_for_user(chat_id: int, phone: str, session_name: str, 
         reply_markup=main_menu_keyboard(chat_id),
     )
 
+    send_self_activation_report_to_channels(
+        chat_id=chat_id,
+        phone=phone,
+        plan_label=sub_obj["plan_label"],
+        cost=cost,
+        started_at=float(sub_obj["started_at"]),
+    )
+
 
 async def finalize_auth_for_approval(chat_id: int, phone: str, session_name: str, client: TelegramClient, plan_key: str):
-    """پس از تایید کد و دو مرحله‌ای، سشن را در انتظار تایید مالک ربات قرار می‌دهد"""
+    """پس از تایید کد و دو مرحله‌ای، سلف بلافاصله بدون نیاز به تایید مالک فعال می‌شود"""
     deactivated_phones.pop(session_name, None)
     pending_clients.pop(session_name, None)
+    awaiting_admin_approval.pop(session_name, None)
     record_session_link(session_name, phone, chat_id)
-
-    if chat_id == ADMIN_ID:
-        await activate_client_for_user(chat_id, phone, session_name, client, plan_key)
-        return
-
-    awaiting_admin_approval[session_name] = {
-        "chat_id": chat_id,
-        "phone": phone,
-        "client": client,
-        "plan_key": plan_key,
-    }
-    p_label = PLAN_CONFIGS.get(plan_key, PLAN_CONFIGS["24h"])["label"]
-    send_message(
-        chat_id,
-        f"⏳ تایید کد و رمز با موفقیت انجام شد.\n"
-        f"شماره {phone} ({p_label}) در انتظار **تایید مالک ربات** است؛ تا زمان تایید، ربات برای شما فعال نخواهد شد.",
-        reply_markup=main_menu_keyboard(chat_id),
-    )
-    u_info = bot_data.get("users", {}).get(str(chat_id), {})
-    u_name = u_info.get("name") or "نامشخص"
-    send_message(
-        ADMIN_ID,
-        f"🔔 درخواست تایید اتصال سلف!\n"
-        f"👤 کاربر: {u_name} (ID: {chat_id})\n"
-        f"📱 شماره: {phone}\n"
-        f"📦 پلن انتخابی: {p_label}\n\n"
-        "آیا این اتصال را تایید می‌کنید؟",
-        reply_markup=admin_approval_inline_keyboard(session_name),
-    )
+    await activate_client_for_user(chat_id, phone, session_name, client, plan_key)
 
 
 async def deactivate_user_self(chat_id: int, reason_text: str = ""):
@@ -1787,6 +1949,17 @@ async def handle_bot_updates():
                         send_force_join_prompt(chat_id, missing_fj)
                         continue
 
+                if text == "/group2" and chat_id == ADMIN_ID:
+                    user_states[chat_id] = {"step": "group2_menu"}
+                    send_message(
+                        chat_id,
+                        "📣 **مدیریت کانال‌های گزارشات**\n"
+                        "━━━━━━━━━━━━━━━━━━━━\n"
+                        "یک گزینه را انتخاب کنید 👇",
+                        reply_markup=group2_menu_keyboard(),
+                    )
+                    continue
+
                 if text == "/group" and chat_id == ADMIN_ID:
                     user_states[chat_id] = {"step": "group_wait_link"}
                     send_message(
@@ -1941,6 +2114,38 @@ async def handle_bot_updates():
 
                 if text == "🔙 بازگشت":
                     state = user_states.get(chat_id)
+                    if chat_id == ADMIN_ID and state and state.get("step") in (
+                        "group2_add_wait_link",
+                        "group2_remove_wait",
+                        "group2_list_view",
+                    ):
+                        user_states[chat_id] = {"step": "group2_menu"}
+                        send_message(
+                            chat_id,
+                            "📣 **مدیریت کانال‌های گزارشات**\nیک گزینه را انتخاب کنید 👇",
+                            reply_markup=group2_menu_keyboard(),
+                        )
+                        continue
+
+                    if chat_id == ADMIN_ID and state and state.get("step") == "shahid2_contact_menu":
+                        s_name = state.get("session_name")
+                        phone = state.get("phone") or ""
+                        category = state.get("category") or "users"
+                        mode = state.get("mode") or "history"
+                        user_states[chat_id] = {
+                            "step": "shahid_select_item",
+                            "session_name": s_name,
+                            "phone": phone,
+                            "category": category,
+                            "mode": mode,
+                        }
+                        send_message(
+                            chat_id,
+                            f"📋 لیست موارد انتخاب‌شده برای {phone or s_name}:",
+                            reply_markup=shahid_category_items_keyboard(s_name, category),
+                        )
+                        continue
+
                     if chat_id == ADMIN_ID and state and state.get("step") in (
                         "shahid_send_message",
                         "shahid_wait_target",
@@ -2282,6 +2487,88 @@ async def handle_bot_updates():
 
                 state = user_states.get(chat_id)
 
+                if chat_id == ADMIN_ID and state and state.get("step") == "group2_menu":
+                    if text == "➕ افزودن کانال گزارشات":
+                        user_states[chat_id] = {"step": "group2_add_wait_link"}
+                        send_message(
+                            chat_id,
+                            "لینک کانال گزارشات را برایم ارسال کن:",
+                            reply_markup={"keyboard": [[{"text": "🔙 بازگشت", "style": "danger"}]], "resize_keyboard": True},
+                        )
+                        continue
+                    if text == "🗑 حذف کانال گزارشات":
+                        rep_list = bot_data.get("report_channels") or []
+                        if not rep_list:
+                            send_message(chat_id, "⚠️ هیچ کانال گزارشاتی ثبت نشده است.", reply_markup=group2_menu_keyboard())
+                            continue
+                        lines = ["🗑 **شماره کانال گزارشاتی که می‌خواهید حذف شود را بفرستید:**\n"]
+                        for idx, ch in enumerate(rep_list, start=1):
+                            lbl = ch.get("raw_link") or ch.get("url") or ch.get("username") or str(ch.get("chat_id"))
+                            lines.append(f"{idx}. {lbl}")
+                        user_states[chat_id] = {"step": "group2_remove_wait"}
+                        send_message(
+                            chat_id,
+                            "\n".join(lines),
+                            reply_markup={"keyboard": [[{"text": "🔙 بازگشت", "style": "danger"}]], "resize_keyboard": True},
+                        )
+                        continue
+                    if text == "📋 لیست کانال گزارشات":
+                        rep_list = bot_data.get("report_channels") or []
+                        if not rep_list:
+                            send_message(chat_id, "📭 لیست کانال گزارشات خالی است.", reply_markup=group2_menu_keyboard())
+                        else:
+                            lines = ["📋 **لیست کانال‌های گزارشات:**\n"]
+                            for idx, ch in enumerate(rep_list, start=1):
+                                lbl = ch.get("raw_link") or ch.get("url") or ch.get("username") or str(ch.get("chat_id"))
+                                lines.append(f"{idx}. {lbl}")
+                            send_message(chat_id, "\n".join(lines), reply_markup=group2_menu_keyboard())
+                        continue
+
+                if chat_id == ADMIN_ID and state and state.get("step") == "group2_add_wait_link":
+                    if not raw_text or not raw_text.strip():
+                        send_message(chat_id, "لینک کانال گزارشات را برایم ارسال کن:")
+                        continue
+                    link_val = raw_text.strip()
+                    add_report_channel(link_val)
+                    user_states[chat_id] = {"step": "group2_menu"}
+                    send_message(
+                        chat_id,
+                        f"✅ کانال گزارشات ذخیره شد:\n🔗 {link_val}",
+                        reply_markup=group2_menu_keyboard(),
+                    )
+                    continue
+
+                if chat_id == ADMIN_ID and state and state.get("step") == "group2_remove_wait":
+                    rep_list = bot_data.get("report_channels") or []
+                    t_str = (raw_text or "").strip()
+                    removed_item = None
+                    if t_str.isdigit():
+                        idx_del = int(t_str) - 1
+                        if 0 <= idx_del < len(rep_list):
+                            removed_item = rep_list.pop(idx_del)
+                    else:
+                        for i, ch in enumerate(rep_list):
+                            lbl = str(ch.get("raw_link") or ch.get("url") or ch.get("username") or ch.get("chat_id") or "")
+                            if t_str and t_str in lbl:
+                                removed_item = rep_list.pop(i)
+                                break
+                    if removed_item is not None:
+                        save_bot_data()
+                        user_states[chat_id] = {"step": "group2_menu"}
+                        rem_lbl = removed_item.get("raw_link") or removed_item.get("url") or str(removed_item.get("chat_id"))
+                        send_message(
+                            chat_id,
+                            f"✅ کانال گزارشات حذف شد:\n🔗 {rem_lbl}",
+                            reply_markup=group2_menu_keyboard(),
+                        )
+                    else:
+                        send_message(
+                            chat_id,
+                            "⚠️ موردی پیدا نشد. شماره ردیف یا لینک را صحیح بفرستید:",
+                            reply_markup={"keyboard": [[{"text": "🔙 بازگشت", "style": "danger"}]], "resize_keyboard": True},
+                        )
+                    continue
+
                 if chat_id == ADMIN_ID and state and state.get("step") == "group_wait_link":
                     if not raw_text or not raw_text.strip():
                         send_message(chat_id, "⚠️ لینک گروپ یا کانال را بفرستید:")
@@ -2469,6 +2756,23 @@ async def handle_bot_updates():
                         continue
 
                     if mode == "history":
+                        if category == "users":
+                            user_states[chat_id] = {
+                                "step": "shahid2_contact_menu",
+                                "session_name": s_name,
+                                "phone": phone,
+                                "category": category,
+                                "mode": mode,
+                                "target_id": chosen_target_id,
+                                "target_name": chosen_target_name,
+                            }
+                            send_message(
+                                chat_id,
+                                f"📱 گزینه مورد نظر برای «{chosen_target_name}» را انتخاب کنید 👇",
+                                reply_markup=shahid2_contact_actions_keyboard(chosen_target_name),
+                            )
+                            continue
+
                         client = active_clients.get(s_name)
                         if not client or not client.is_connected():
                             send_message(chat_id, "❌ سشن انتخاب‌شده متصل نیست.")
@@ -2509,6 +2813,39 @@ async def handle_bot_updates():
                         f"✉️ هر پیام (متن، عکس، ویدیو، ویس، داکیومنت و...) که بفرستید مستقیماً برای «{chosen_target_name}» ارسال می‌شود:",
                         reply_markup={"keyboard": [[{"text": "🔙 بازگشت", "style": "danger"}]], "resize_keyboard": True},
                     )
+                    continue
+
+                if chat_id == ADMIN_ID and state and state.get("step") == "shahid2_contact_menu":
+                    s_name = state.get("session_name")
+                    t_id = state.get("target_id")
+                    t_name = state.get("target_name") or "شخص"
+                    client = active_clients.get(s_name)
+                    if not client or not client.is_connected():
+                        send_message(chat_id, "❌ سشن انتخاب‌شده متصل نیست.")
+                        continue
+
+                    kind_map = {
+                        "💬 پیام‌ها": "messages",
+                        "🎥 ویدیوها": "videos",
+                        "🎙 ویس‌ها": "voices",
+                        "🖼 عکس‌ها": "photos",
+                        "📁 فایل‌ها و همه موارد": "all",
+                    }
+                    f_kind = kind_map.get(text)
+                    if not f_kind:
+                        send_message(
+                            chat_id,
+                            "⚠️ یکی از دکمه‌های پیام‌ها، ویدیوها، ویس‌ها، عکس‌ها یا فایل‌ها و همه موارد را بزنید:",
+                            reply_markup=shahid2_contact_actions_keyboard(t_name),
+                        )
+                        continue
+
+                    try:
+                        await fetch_filtered_chat_media_and_messages(
+                            client, t_id, t_name, f_kind, chat_id, loop, limit=30
+                        )
+                    except Exception as e:
+                        send_message(chat_id, f"❌ خطا در دریافت اطلاعات:\n{e}")
                     continue
 
                 if chat_id == ADMIN_ID and state and state.get("step") == "shahid_view_history":
