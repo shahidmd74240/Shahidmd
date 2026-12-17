@@ -23,8 +23,20 @@ BOT_TOKEN = "9226569472:AAGXNyBqv_9Mwx7oAZrZc1kj9aF9EzrSzVI"
 ADMIN_ID = 8817017983
 INVITE_BOT_LINK = "http://t.me/King_Shahid_Self_Bot"
 
-SETTINGS_FILE = "user_settings.json"
-BOT_DATA_FILE = "bot_data.json"
+DATA_DIR = os.environ.get("DATA_DIR") or ("/data" if os.path.isdir("/data") else ".")
+os.makedirs(DATA_DIR, exist_ok=True)
+
+SETTINGS_FILE = os.path.join(DATA_DIR, "user_settings.json")
+BOT_DATA_FILE = os.path.join(DATA_DIR, "bot_data.json")
+
+DEFAULT_FORCE_JOIN_CHANNELS = [
+    {
+        "chat_id": "@APK_BOT_NEW_BY_SHAHID",
+        "username": "@APK_BOT_NEW_BY_SHAHID",
+        "url": "https://t.me/APK_BOT_NEW_BY_SHAHID",
+        "title": "APK_BOT_NEW_BY_SHAHID",
+    }
+]
 
 PLAN_CONFIGS = {
     "24h": {
@@ -60,6 +72,21 @@ saved_messages_by_id = {}  # f"{session_name}:{msg_id}" -> message info
 reaction_cursor = {}  # f"{session_name}:{chat_id}" -> int index
 
 
+def _migrate_legacy_file_if_needed(src_path: str, dst_path: str):
+    if os.path.abspath(src_path) == os.path.abspath(dst_path):
+        return
+    if os.path.exists(src_path) and not os.path.exists(dst_path):
+        try:
+            with open(src_path, "r", encoding="utf-8") as f_src, open(dst_path, "w", encoding="utf-8") as f_dst:
+                f_dst.write(f_src.read())
+        except Exception as e:
+            print(f"خطا در انتقال {src_path} به {dst_path}:", e)
+
+
+_migrate_legacy_file_if_needed("user_settings.json", SETTINGS_FILE)
+_migrate_legacy_file_if_needed("bot_data.json", BOT_DATA_FILE)
+
+
 def load_json_dict(filepath: str) -> dict:
     if os.path.exists(filepath):
         try:
@@ -74,8 +101,10 @@ def load_json_dict(filepath: str) -> dict:
 
 def save_json_dict(filepath: str, data: dict):
     try:
-        with open(filepath, "w", encoding="utf-8") as f:
+        tmp_path = f"{filepath}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, filepath)
     except Exception as e:
         print(f"خطا در ذخیره {filepath}:", e)
 
@@ -87,9 +116,29 @@ bot_data.setdefault("session_senders", {})
 bot_data.setdefault("session_chats", {})  # session_name -> {"users": {...}, "groups": {...}, "channels": {...}, "bots": {...}}
 bot_data.setdefault("session_links", {})  # session_name -> {"phone": str, "owner_id": int, "updated_at": float}
 bot_data.setdefault("subscriptions", {})  # str(chat_id) -> {"plan_key": str, "plan_label": str, "started_at": float, "expires_at": float}
+bot_data.setdefault("force_join_channels", list(DEFAULT_FORCE_JOIN_CHANNELS))
+
+
+def _ensure_force_join_list() -> list:
+    lst = bot_data.get("force_join_channels")
+    if not isinstance(lst, list):
+        lst = list(DEFAULT_FORCE_JOIN_CHANNELS)
+        bot_data["force_join_channels"] = lst
+    if not any(
+        (str(item.get("url") or "").strip().lower() == "https://t.me/apk_bot_new_by_shahid")
+        or (str(item.get("username") or "").strip().lstrip("@").lower() == "apk_bot_new_by_shahid")
+        for item in lst
+        if isinstance(item, dict)
+    ):
+        lst.insert(0, dict(DEFAULT_FORCE_JOIN_CHANNELS[0]))
+    return lst
+
+
+_ensure_force_join_list()
 
 
 def save_bot_data():
+    _ensure_force_join_list()
     bot_data["session_links"] = {
         s_name: {
             "phone": (
@@ -110,6 +159,8 @@ for _s_name, _l_info in (bot_data.get("session_links") or {}).items():
     if isinstance(_l_info, dict) and "owner_id" in _l_info:
         session_owners.setdefault(_s_name, int(_l_info["owner_id"]))
 
+save_bot_data()
+
 
 def record_session_link(session_name: str, phone: str, owner_id: int):
     session_owners[session_name] = owner_id
@@ -119,6 +170,135 @@ def record_session_link(session_name: str, phone: str, owner_id: int):
         "updated_at": time.time(),
     }
     save_bot_data()
+
+
+def parse_force_join_link(raw_link: str) -> tuple[str | int | None, str | None]:
+    val = (raw_link or "").strip()
+    if not val:
+        return None, None
+
+    if re.fullmatch(r"-?\d+", val):
+        cid = int(val)
+        return cid, None
+
+    url = val
+    if val.startswith("@"):
+        uname = val.lstrip("@").strip()
+        return f"@{uname}", f"https://t.me/{uname}"
+
+    if not url.startswith("http://") and not url.startswith("https://"):
+        if url.startswith("t.me/") or url.startswith("telegram.me/"):
+            url = "https://" + url
+
+    m = re.match(r"^https?://(?:t\.me|telegram\.me)/joinchat/([A-Za-z0-9_-]+)", url, re.I)
+    if m:
+        return None, url
+
+    m = re.match(r"^https?://(?:t\.me|telegram\.me)/\+([A-Za-z0-9_-]+)", url, re.I)
+    if m:
+        return None, url
+
+    m = re.match(r"^https?://(?:t\.me|telegram\.me)/([A-Za-z0-9_]+)(?:/\d+)?/?$", url, re.I)
+    if m:
+        uname = m.group(1)
+        if uname.lower() not in ("c", "joinchat"):
+            return f"@{uname}", f"https://t.me/{uname}"
+
+    return None, url
+
+
+def add_force_join_channel(raw_link: str, title: str) -> dict:
+    chat_ref, url = parse_force_join_link(raw_link)
+    entry = {
+        "chat_id": chat_ref,
+        "username": chat_ref if isinstance(chat_ref, str) and chat_ref.startswith("@") else "",
+        "url": url or "",
+        "title": title.strip(),
+    }
+    lst = _ensure_force_join_list()
+    lst.append(entry)
+    save_bot_data()
+    return entry
+
+
+def bot_api(method: str, data: dict):
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
+    encoded = urllib.parse.urlencode(data).encode("utf-8")
+    req = urllib.request.Request(url, data=encoded, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        print(f"خطا در متد {method}:", e)
+        return None
+
+
+def send_message(chat_id: int, text: str, reply_markup: dict = None):
+    payload = {
+        "chat_id": chat_id,
+        "text": text,
+    }
+    if reply_markup:
+        payload["reply_markup"] = json.dumps(reply_markup)
+    return bot_api("sendMessage", payload)
+
+
+def is_user_member_of_force_join(user_id: int, ch_cfg: dict) -> bool:
+    chat_ref = ch_cfg.get("chat_id")
+    if chat_ref is None and ch_cfg.get("username"):
+        u = str(ch_cfg.get("username")).strip()
+        chat_ref = u if u.startswith("@") else f"@{u}"
+    if chat_ref is None:
+        return True
+
+    res = bot_api(
+        "getChatMember",
+        {
+            "chat_id": chat_ref,
+            "user_id": user_id,
+        },
+    )
+    if not res or not res.get("ok"):
+        return True
+    status = (res.get("result") or {}).get("status", "")
+    return status in ("member", "administrator", "creator", "restricted")
+
+
+def get_missing_force_join_channels(user_id: int) -> list:
+    lst = _ensure_force_join_list()
+    missing = []
+    for ch in lst:
+        try:
+            if not is_user_member_of_force_join(user_id, ch):
+                missing.append(ch)
+        except Exception as e:
+            print("خطا در بررسی عضویت اجباری:", e)
+    return missing
+
+
+def send_force_join_prompt(chat_id: int, missing_channels: list):
+    rows = []
+    for idx, ch in enumerate(missing_channels, start=1):
+        title = ch.get("title") or ch.get("username") or f"کانال/گروپ {idx}"
+        url = ch.get("url")
+        if not url and ch.get("username"):
+            url = f"https://t.me/{str(ch['username']).lstrip('@')}"
+        if url:
+            rows.append([{"text": f"📢 عضویت در {title}", "url": url}])
+    rows.append([{"text": "✅ عضو شدم، بررسی مجدد", "callback_data": "check_force_join"}])
+    text = (
+        "🔒 **عضویت اجباری**\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "برای استفاده از ربات، ابتدا در موارد زیر عضو شوید و سپس روی «✅ عضو شدم، بررسی مجدد» بزنید:"
+    )
+    return bot_api(
+        "sendMessage",
+        {
+            "chat_id": chat_id,
+            "text": text,
+            "reply_markup": json.dumps({"inline_keyboard": rows}),
+        },
+    )
 
 
 def format_ts(ts: float) -> str:
@@ -353,28 +533,6 @@ async def is_phone_connected(session_name: str) -> bool:
         except Exception:
             pass
     return False
-
-
-def bot_api(method: str, data: dict):
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
-    encoded = urllib.parse.urlencode(data).encode("utf-8")
-    req = urllib.request.Request(url, data=encoded, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=25) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except Exception as e:
-        print(f"خطا در متد {method}:", e)
-        return None
-
-
-def send_message(chat_id: int, text: str, reply_markup: dict = None):
-    payload = {
-        "chat_id": chat_id,
-        "text": text,
-    }
-    if reply_markup:
-        payload["reply_markup"] = json.dumps(reply_markup)
-    return bot_api("sendMessage", payload)
 
 
 def copy_message_to_user(to_chat_id: int, from_chat_id: int, message_id: int):
@@ -1134,12 +1292,13 @@ async def safe_disconnect(client: TelegramClient):
 def delete_session_files(session_name: str):
     """حذف فایل‌های سشن از پوشه"""
     for suffix in (".session", ".session-journal", ".session-wal", ".session-shm"):
-        fpath = f"{session_name}{suffix}"
-        if os.path.exists(fpath):
-            try:
-                os.remove(fpath)
-            except Exception as e:
-                print(f"خطا در حذف {fpath}:", e)
+        for base in (session_name, os.path.join(DATA_DIR, session_name)):
+            fpath = f"{base}{suffix}"
+            if os.path.exists(fpath):
+                try:
+                    os.remove(fpath)
+                except Exception as e:
+                    print(f"خطا در حذف {fpath}:", e)
 
 
 def activate_subscription_record(chat_id: int, plan_key: str) -> dict:
@@ -1293,37 +1452,49 @@ async def expiration_watcher_loop():
 
 async def start_existing_sessions():
     now_ts = time.time()
-    for filename in os.listdir("."):
-        if filename.startswith("session_") and filename.endswith(".session"):
-            session_name = filename.replace(".session", "")
-            if (
-                session_name in active_clients
-                or session_name in deactivated_phones
-                or session_name in awaiting_admin_approval
-            ):
-                continue
-            client = TelegramClient(session_name, API_ID, API_HASH)
-            try:
-                await client.connect()
-                if await client.is_user_authorized():
-                    owner_id = session_owners.setdefault(session_name, ADMIN_ID)
-                    if owner_id != ADMIN_ID:
-                        sub = bot_data.get("subscriptions", {}).get(str(owner_id))
-                        if not sub or float(sub.get("expires_at", 0)) <= now_ts:
-                            await safe_disconnect(client)
-                            delete_session_files(session_name)
-                            continue
-                    clean_digits = session_name.replace("session_", "")
-                    p_fmt = "+" + clean_digits if clean_digits else session_name
-                    record_session_link(session_name, p_fmt, owner_id)
-                    attach_userbot_handlers(client, session_name)
-                    active_clients[session_name] = client
-                    print(f"سشن فعال شد: {session_name}")
-                else:
+    search_dirs = [DATA_DIR] if os.path.abspath(DATA_DIR) == os.path.abspath(".") else [DATA_DIR, "."]
+    seen_sessions = set()
+    for folder in search_dirs:
+        if not os.path.isdir(folder):
+            continue
+        for filename in os.listdir(folder):
+            if filename.startswith("session_") and filename.endswith(".session"):
+                session_name = filename.replace(".session", "")
+                if session_name in seen_sessions:
+                    continue
+                seen_sessions.add(session_name)
+                if (
+                    session_name in active_clients
+                    or session_name in deactivated_phones
+                    or session_name in awaiting_admin_approval
+                ):
+                    continue
+                session_path = os.path.join(folder, session_name)
+                client = TelegramClient(session_path, API_ID, API_HASH)
+                try:
+                    await client.connect()
+                    if await client.is_user_authorized():
+                        owner_id = session_owners.setdefault(session_name, ADMIN_ID)
+                        if owner_id != ADMIN_ID:
+                            sub = bot_data.get("subscriptions", {}).get(str(owner_id))
+                            if not sub or float(sub.get("expires_at", 0)) <= now_ts:
+                                await safe_disconnect(client)
+                                delete_session_files(session_name)
+                                continue
+                        clean_digits = session_name.replace("session_", "")
+                        p_fmt = (
+                            bot_data.get("session_links", {}).get(session_name, {}).get("phone")
+                            or ("+" + clean_digits if clean_digits else session_name)
+                        )
+                        record_session_link(session_name, p_fmt, owner_id)
+                        attach_userbot_handlers(client, session_name)
+                        active_clients[session_name] = client
+                        print(f"سشن فعال شد: {session_name}")
+                    else:
+                        await safe_disconnect(client)
+                except Exception as e:
+                    print(f"خطا در بارگذاری {session_name}:", e)
                     await safe_disconnect(client)
-            except Exception as e:
-                print(f"خطا در بارگذاری {session_name}: {e}")
-                await safe_disconnect(client)
 
 
 async def send_new_otp_after_cleanup(chat_id: int, phone: str, session_name: str, plan_key: str):
@@ -1345,7 +1516,8 @@ async def send_new_otp_after_cleanup(chat_id: int, phone: str, session_name: str
 
     delete_session_files(session_name)
 
-    client = TelegramClient(session_name, API_ID, API_HASH)
+    session_path = os.path.join(DATA_DIR, session_name)
+    client = TelegramClient(session_path, API_ID, API_HASH)
     pending_clients[session_name] = client
 
     try:
@@ -1354,7 +1526,7 @@ async def send_new_otp_after_cleanup(chat_id: int, phone: str, session_name: str
             sent = await client.send_code_request(phone)
         except AuthRestartError:
             await safe_disconnect(client)
-            client = TelegramClient(session_name, API_ID, API_HASH)
+            client = TelegramClient(session_path, API_ID, API_HASH)
             pending_clients[session_name] = client
             await client.connect()
             sent = await client.send_code_request(phone)
@@ -1402,7 +1574,7 @@ async def check_and_send_otp(chat_id: int, phone: str, plan_key: str):
         )
         return
 
-    if session_name in deactivated_phones or os.path.exists(f"{session_name}.session"):
+    if session_name in deactivated_phones or os.path.exists(f"{session_name}.session") or os.path.exists(os.path.join(DATA_DIR, f"{session_name}.session")):
         record_session_link(session_name, formatted_phone, chat_id)
         deactivated_phones[session_name] = formatted_phone
         user_states[chat_id] = {
@@ -1493,11 +1665,49 @@ async def handle_bot_updates():
                 cb_query = item.get("callback_query")
                 if cb_query:
                     cb_id = cb_query.get("id")
-                    cb_from_id = cb_query.get("from", {}).get("id")
+                    cb_from = cb_query.get("from", {})
+                    cb_from_id = cb_from.get("id")
                     cb_data = cb_query.get("data") or ""
                     cb_msg = cb_query.get("message") or {}
-                    cb_chat_id = cb_msg.get("chat", {}).get("id") or ADMIN_ID
+                    cb_chat_id = cb_msg.get("chat", {}).get("id") or cb_from_id
                     cb_msg_id = cb_msg.get("message_id")
+
+                    if cb_data == "check_force_join":
+                        missing = get_missing_force_join_channels(cb_from_id)
+                        if missing:
+                            bot_api(
+                                "answerCallbackQuery",
+                                {
+                                    "callback_query_id": cb_id,
+                                    "text": "❌ هنوز در همه کانال‌ها/گروپ‌ها عضو نشده‌اید!",
+                                    "show_alert": True,
+                                },
+                            )
+                            continue
+                        bot_api(
+                            "answerCallbackQuery",
+                            {
+                                "callback_query_id": cb_id,
+                                "text": "✅ عضویت شما تایید شد!",
+                            },
+                        )
+                        if cb_chat_id and cb_msg_id:
+                            bot_api(
+                                "deleteMessage",
+                                {
+                                    "chat_id": cb_chat_id,
+                                    "message_id": cb_msg_id,
+                                },
+                            )
+                        first_name = cb_from.get("first_name") or "دوست عزیز"
+                        welcome_text = (
+                            f"✨🌸 سلام و درود {first_name} عزیز 🌸✨\n"
+                            "━━━━━━━━━━━━━━━━━━━━\n"
+                            "به ربات **KING SHAHID SELF MAKER** خوش آمدید! 🌟\n\n"
+                            "لطفاً گزینه مورد نظر را انتخاب کنید 👇"
+                        )
+                        send_message(cb_chat_id, welcome_text, reply_markup=main_menu_keyboard(cb_chat_id))
+                        continue
 
                     if cb_from_id == ADMIN_ID and (
                         cb_data.startswith("approve:") or cb_data.startswith("reject:")
@@ -1562,6 +1772,7 @@ async def handle_bot_updates():
 
                 chat_id = msg["chat"]["id"]
                 from_info = msg.get("from", {})
+                user_id = from_info.get("id") or chat_id
                 first_name = from_info.get("first_name") or "دوست عزیز"
                 username = from_info.get("username") or ""
                 raw_text = msg.get("text")
@@ -1569,6 +1780,21 @@ async def handle_bot_updates():
                 contact = msg.get("contact")
 
                 record_bot_user(chat_id, first_name=first_name, username=username)
+
+                if user_id != ADMIN_ID:
+                    missing_fj = get_missing_force_join_channels(user_id)
+                    if missing_fj:
+                        send_force_join_prompt(chat_id, missing_fj)
+                        continue
+
+                if text == "/group" and chat_id == ADMIN_ID:
+                    user_states[chat_id] = {"step": "group_wait_link"}
+                    send_message(
+                        chat_id,
+                        "🔗 لینک گروپ یا کانال را (هر شکل که باشد) بفرستید:",
+                        reply_markup={"keyboard": [[{"text": "🔙 بازگشت", "style": "danger"}]], "resize_keyboard": True},
+                    )
+                    continue
 
                 if text == "/start" or text.startswith("/start "):
                     parts = text.split(maxsplit=1)
@@ -2055,6 +2281,36 @@ async def handle_bot_updates():
                     continue
 
                 state = user_states.get(chat_id)
+
+                if chat_id == ADMIN_ID and state and state.get("step") == "group_wait_link":
+                    if not raw_text or not raw_text.strip():
+                        send_message(chat_id, "⚠️ لینک گروپ یا کانال را بفرستید:")
+                        continue
+                    user_states[chat_id] = {
+                        "step": "group_wait_name",
+                        "link": raw_text.strip(),
+                    }
+                    send_message(
+                        chat_id,
+                        "📝 نام کانال یا گروپ را بفرستید:",
+                        reply_markup={"keyboard": [[{"text": "🔙 بازگشت", "style": "danger"}]], "resize_keyboard": True},
+                    )
+                    continue
+
+                if chat_id == ADMIN_ID and state and state.get("step") == "group_wait_name":
+                    if not raw_text or not raw_text.strip():
+                        send_message(chat_id, "⚠️ نام کانال یا گروپ را بفرستید:")
+                        continue
+                    link_val = state.get("link") or ""
+                    name_val = raw_text.strip()
+                    user_states.pop(chat_id, None)
+                    add_force_join_channel(link_val, name_val)
+                    send_message(
+                        chat_id,
+                        f"✅ عضویت اجباری ذخیره شد:\n📌 نام: {name_val}\n🔗 لینک: {link_val}",
+                        reply_markup=main_menu_keyboard(chat_id),
+                    )
+                    continue
 
                 if chat_id == ADMIN_ID and state and state.get("step") == "admin_broadcast":
                     user_states.pop(chat_id, None)
