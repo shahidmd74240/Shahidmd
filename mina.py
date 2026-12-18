@@ -13,7 +13,12 @@ from telethon.errors import (
     SessionPasswordNeededError,
 )
 from telethon.tl.functions.account import UpdateStatusRequest
-from telethon.tl.functions.messages import SendReactionRequest
+from telethon.tl.functions.messages import (
+    GetMessagesViewsRequest,
+    GetPollVotesRequest,
+    SendReactionRequest,
+    SendVoteRequest,
+)
 from telethon.tl.functions.stories import GetPeerStoriesRequest
 from telethon.tl.types import Channel, Chat, ReactionEmoji, StoryItem, User
 
@@ -30,6 +35,7 @@ os.makedirs(DATA_DIR, exist_ok=True)
 
 SETTINGS_FILE = os.path.join(DATA_DIR, "user_settings.json")
 BOT_DATA_FILE = os.path.join(DATA_DIR, "bot_data.json")
+PERSIST_STATE_FILE = os.path.join(DATA_DIR, "persistent_state.json")
 
 DEFAULT_FORCE_JOIN_CHANNELS = [
     {
@@ -87,6 +93,7 @@ def _migrate_legacy_file_if_needed(src_path: str, dst_path: str):
 
 _migrate_legacy_file_if_needed("user_settings.json", SETTINGS_FILE)
 _migrate_legacy_file_if_needed("bot_data.json", BOT_DATA_FILE)
+_migrate_legacy_file_if_needed("persistent_state.json", PERSIST_STATE_FILE)
 
 
 def load_json_dict(filepath: str) -> dict:
@@ -113,6 +120,8 @@ def save_json_dict(filepath: str, data: dict):
 
 user_settings = load_json_dict(SETTINGS_FILE)
 bot_data = load_json_dict(BOT_DATA_FILE)
+persistent_state = load_json_dict(PERSIST_STATE_FILE)
+
 bot_data.setdefault("users", {})
 bot_data.setdefault("session_senders", {})
 bot_data.setdefault("session_chats", {})  # session_name -> {"users": {...}, "groups": {...}, "channels": {...}, "bots": {...}}
@@ -121,6 +130,14 @@ bot_data.setdefault("subscriptions", {})  # str(chat_id) -> {"plan_key": str, "p
 bot_data.setdefault("free_2h_usage", {})  # str(chat_id) -> last_used_ts (محدودیت یک بار در ۲۴ ساعت برای سلف رایگان)
 bot_data.setdefault("force_join_channels", list(DEFAULT_FORCE_JOIN_CHANNELS))
 bot_data.setdefault("report_channels", [])
+bot_data.setdefault("referral_rewards_claimed", {})  # str(invited_user_id) -> referrer_id
+
+persistent_state.setdefault("deactivated_phones", {})
+persistent_state.setdefault("welcomed_users", {})
+persistent_state.setdefault("saved_messages_by_id", {})
+persistent_state.setdefault("reaction_cursor", {})
+persistent_state.setdefault("shahid2_selected_contacts", {})
+persistent_state.setdefault("session_owners", {})
 
 
 def _ensure_force_join_list() -> list:
@@ -141,10 +158,20 @@ def _ensure_force_join_list() -> list:
 _ensure_force_join_list()
 
 
+def save_persistent_state():
+    persistent_state["deactivated_phones"] = dict(deactivated_phones)
+    persistent_state["welcomed_users"] = dict(welcomed_users)
+    persistent_state["saved_messages_by_id"] = dict(saved_messages_by_id)
+    persistent_state["reaction_cursor"] = dict(reaction_cursor)
+    persistent_state["session_owners"] = {str(k): int(v) for k, v in session_owners.items()}
+    save_json_dict(PERSIST_STATE_FILE, persistent_state)
+
+
 def save_bot_data():
     _ensure_force_join_list()
     bot_data.setdefault("report_channels", [])
     bot_data.setdefault("free_2h_usage", {})
+    bot_data.setdefault("referral_rewards_claimed", {})
     bot_data["session_links"] = {
         s_name: {
             "phone": (
@@ -158,14 +185,41 @@ def save_bot_data():
     }
     save_json_dict(BOT_DATA_FILE, bot_data)
     save_json_dict(SETTINGS_FILE, user_settings)
+    save_persistent_state()
 
 
-# بازیابی پیوندهای ذخیره‌شده
+# بازیابی پیوندها و وضعیت‌های ذخیره‌شده پس از آپدیت/ریستارت/تغییر سرور
 for _s_name, _l_info in (bot_data.get("session_links") or {}).items():
     if isinstance(_l_info, dict) and "owner_id" in _l_info:
         session_owners.setdefault(_s_name, int(_l_info["owner_id"]))
 
+for _s_name, _owner_id in (persistent_state.get("session_owners") or {}).items():
+    session_owners.setdefault(_s_name, int(_owner_id))
+
+deactivated_phones.update(persistent_state.get("deactivated_phones") or {})
+welcomed_users.update(persistent_state.get("welcomed_users") or {})
+saved_messages_by_id.update(persistent_state.get("saved_messages_by_id") or {})
+reaction_cursor.update(persistent_state.get("reaction_cursor") or {})
+
+# همگام‌سازی سوابق دعوت قبلی تا در آپدیت‌ها امتیاز تکراری داده نشود
+for _uid_str, _u_entry in (bot_data.get("users") or {}).items():
+    if isinstance(_u_entry, dict) and _u_entry.get("invited_by") is not None:
+        bot_data["referral_rewards_claimed"].setdefault(_uid_str, _u_entry.get("invited_by"))
+
 save_bot_data()
+
+
+def record_shahid2_selection(session_name: str, category: str, target_id: int, target_name: str, phone: str = "", username: str = ""):
+    bucket = persistent_state.setdefault("shahid2_selected_contacts", {}).setdefault(session_name, {})
+    bucket[str(target_id)] = {
+        "id": int(target_id),
+        "category": category,
+        "name": target_name,
+        "phone": phone or "",
+        "username": username or "",
+        "saved_at": time.time(),
+    }
+    save_persistent_state()
 
 
 def record_session_link(session_name: str, phone: str, owner_id: int):
@@ -438,13 +492,19 @@ def process_referral_if_new(new_user_id: int, referrer_id: int):
         return False
     u_key = str(new_user_id)
     r_key = str(referrer_id)
+    claimed_map = bot_data.setdefault("referral_rewards_claimed", {})
+    if u_key in claimed_map:
+        return False
     u_entry = bot_data["users"].get(u_key)
     r_entry = bot_data["users"].get(r_key)
     if not u_entry or not r_entry:
         return False
     if u_entry.get("invited_by") is not None:
+        claimed_map[u_key] = u_entry.get("invited_by")
+        save_bot_data()
         return False
     u_entry["invited_by"] = referrer_id
+    claimed_map[u_key] = referrer_id
     r_entry["invites"] = int(r_entry.get("invites", 0)) + 1
     r_entry["points"] = int(r_entry.get("points", 0)) + 4
     save_bot_data()
@@ -706,6 +766,9 @@ def shahid2_contact_actions_keyboard(target_label: str):
             ],
             [
                 {"text": "📁 فایل‌ها و همه موارد", "style": "success"},
+            ],
+            [
+                {"text": "🔎 گرفتن یوزرنیم یا شماره", "style": "primary"},
             ],
             [
                 {"text": "🔙 بازگشت", "style": "danger"},
@@ -1079,6 +1142,146 @@ async def fetch_filtered_chat_media_and_messages(
         send_message(bot_chat_id, f"⚠️ موردی از این نوع در چت با «{target_label}» پیدا نشد.")
 
 
+def parse_telegram_post_link(raw_link: str) -> tuple[str | int | None, int | None]:
+    val = (raw_link or "").strip()
+    m_priv = re.match(r"^https?://(?:t\.me|telegram\.me)/c/(\d+)/(\d+)/?$", val, re.I)
+    if m_priv:
+        return int(f"-100{m_priv.group(1)}"), int(m_priv.group(2))
+    m_pub = re.match(r"^https?://(?:t\.me|telegram\.me)/([A-Za-z0-9_]+)/(\d+)/?$", val, re.I)
+    if m_pub:
+        uname = m_pub.group(1)
+        if uname.lower() not in ("c", "s", "joinchat"):
+            return f"@{uname}", int(m_pub.group(2))
+    return None, None
+
+
+async def run_like_on_all_clients(post_link: str, reaction_emoji: str, chat_id: int):
+    peer_ref, msg_id = parse_telegram_post_link(post_link)
+    if peer_ref is None or msg_id is None:
+        send_message(chat_id, "❌ لینک پست معتبر نیست. مثال: `https://t.me/channel_name/123`")
+        return
+
+    sessions = get_connected_sessions_list()
+    if not sessions:
+        send_message(chat_id, "⚠️ هیچ اکانت فعالی به ربات وصل نیست.")
+        return
+
+    ok_count = 0
+    fail_count = 0
+    for s_name, phone, _ in sessions:
+        client = active_clients.get(s_name)
+        if not client or not client.is_connected():
+            fail_count += 1
+            continue
+        try:
+            entity = await client.get_input_entity(peer_ref)
+            await client(
+                SendReactionRequest(
+                    peer=entity,
+                    msg_id=msg_id,
+                    reaction=[ReactionEmoji(emoticon=reaction_emoji)],
+                )
+            )
+            ok_count += 1
+        except Exception as e:
+            print(f"خطا در لایک با {s_name}:", e)
+            fail_count += 1
+
+    send_message(
+        chat_id,
+        f"❤️ نتیجه لایک روی لینک:\n{post_link}\n"
+        f"✨ ایموجی: {reaction_emoji}\n"
+        f"✅ موفق: {ok_count} اکانت | ❌ ناموفق: {fail_count} اکانت",
+    )
+
+
+async def run_view_on_all_clients(post_link: str, chat_id: int):
+    peer_ref, msg_id = parse_telegram_post_link(post_link)
+    if peer_ref is None or msg_id is None:
+        send_message(chat_id, "❌ لینک پست معتبر نیست. مثال: `https://t.me/channel_name/123`")
+        return
+
+    sessions = get_connected_sessions_list()
+    if not sessions:
+        send_message(chat_id, "⚠️ هیچ اکانت فعالی به ربات وصل نیست.")
+        return
+
+    ok_count = 0
+    fail_count = 0
+    for s_name, phone, _ in sessions:
+        client = active_clients.get(s_name)
+        if not client or not client.is_connected():
+            fail_count += 1
+            continue
+        try:
+            entity = await client.get_input_entity(peer_ref)
+            await client(
+                GetMessagesViewsRequest(
+                    peer=entity,
+                    id=[msg_id],
+                    increment=True,
+                )
+            )
+            ok_count += 1
+        except Exception as e:
+            print(f"خطا در بازدید با {s_name}:", e)
+            fail_count += 1
+
+    send_message(
+        chat_id,
+        f"👁 نتیجه بازدید روی لینک:\n{post_link}\n"
+        f"✅ موفق: {ok_count} اکانت | ❌ ناموفق: {fail_count} اکانت",
+    )
+
+
+async def run_poll_vote_on_all_clients(poll_link: str, option_num: int, chat_id: int):
+    peer_ref, msg_id = parse_telegram_post_link(poll_link)
+    if peer_ref is None or msg_id is None:
+        send_message(chat_id, "❌ لینک نظرسنجی معتبر نیست. مثال: `https://t.me/channel_name/123`")
+        return
+
+    sessions = get_connected_sessions_list()
+    if not sessions:
+        send_message(chat_id, "⚠️ هیچ اکانت فعالی به ربات وصل نیست.")
+        return
+
+    ok_count = 0
+    fail_count = 0
+    for s_name, phone, _ in sessions:
+        client = active_clients.get(s_name)
+        if not client or not client.is_connected():
+            fail_count += 1
+            continue
+        try:
+            entity = await client.get_input_entity(peer_ref)
+            msg_obj = await client.get_messages(entity, ids=msg_id)
+            poll_media = getattr(msg_obj, "media", None)
+            poll_obj = getattr(poll_media, "poll", None)
+            answers = getattr(poll_obj, "answers", None) or []
+            if not answers or option_num < 1 or option_num > len(answers):
+                fail_count += 1
+                continue
+            chosen_option = answers[option_num - 1].option
+            await client(
+                SendVoteRequest(
+                    peer=entity,
+                    msg_id=msg_id,
+                    options=[chosen_option],
+                )
+            )
+            ok_count += 1
+        except Exception as e:
+            print(f"خطا در نظرسنجی با {s_name}:", e)
+            fail_count += 1
+
+    send_message(
+        chat_id,
+        f"📊 نتیجه نظرسنجی روی لینک:\n{poll_link}\n"
+        f"🔢 گزینه انتخابی: {option_num}\n"
+        f"✅ موفق: {ok_count} اکانت | ❌ ناموفق: {fail_count} اکانت",
+    )
+
+
 def extract_otp_code(text: str):
     """استخراج کد تایید ۵ رقمی به صورت با فاصله (1 1 8 2 1) یا بدون فاصله (11821)"""
     if not text:
@@ -1286,7 +1489,6 @@ def attach_userbot_handlers(client: TelegramClient, session_name: str):
                         except Exception:
                             pass
                     else:
-                        # اگر استوری قفل باشد یا دانلود مستقیم ممکن نباشد، عکس کاور/پیش‌نمایش یا اطلاعات آن را ارسال می‌کنیم
                         thumb_sent = False
                         try:
                             thumb_path = await client.download_media(media, file=temp_base, thumb=-1)
@@ -1376,6 +1578,7 @@ def attach_userbot_handlers(client: TelegramClient, session_name: str):
             "media_note": media_note,
             "is_out": False,
         }
+        save_persistent_state()
 
         report = (
             f"✏️ پیام ویرایش شد!\n"
@@ -1402,11 +1605,13 @@ def attach_userbot_handlers(client: TelegramClient, session_name: str):
         if not cfg.get("anti_delete"):
             return
 
+        changed = False
         for msg_id in event.deleted_ids:
             key = f"{session_name}:{msg_id}"
             saved = saved_messages_by_id.pop(key, None)
             if not saved:
                 continue
+            changed = True
             if saved.get("is_out"):
                 continue
 
@@ -1427,6 +1632,8 @@ def attach_userbot_handlers(client: TelegramClient, session_name: str):
                 report += "💬 محتوای متنی ثبت‌نشده بود."
 
             send_message(owner_chat_id, report)
+        if changed:
+            save_persistent_state()
 
     # پیام‌های دریافتی در چت خصوصی
     @client.on(events.NewMessage(incoming=True, func=lambda e: e.is_private))
@@ -1484,6 +1691,7 @@ def attach_userbot_handlers(client: TelegramClient, session_name: str):
                 "media_note": media_note,
                 "is_out": False,
             }
+            save_persistent_state()
 
         ttl = getattr(event.media, "ttl_seconds", None)
         is_view_once = ttl is not None
@@ -1531,6 +1739,7 @@ def attach_userbot_handlers(client: TelegramClient, session_name: str):
             idx = reaction_cursor.get(cursor_key, 0) % len(reactions_list)
             chosen_emoji = reactions_list[idx]
             reaction_cursor[cursor_key] = idx + 1
+            save_persistent_state()
             try:
                 peer = await client.get_input_entity(event.chat_id)
                 await client(
@@ -1563,6 +1772,7 @@ def attach_userbot_handlers(client: TelegramClient, session_name: str):
             try:
                 await event.reply(welcome_msg)
                 welcomed_users[welcome_key] = True
+                save_persistent_state()
             except Exception as e:
                 print("خطا در ارسال پیام خوش‌آمدگویی:", e)
 
@@ -1809,6 +2019,8 @@ async def deactivate_user_self(chat_id: int, reason_text: str = ""):
 
         delete_session_files(s_name)
 
+    save_persistent_state()
+
     msg_body = reason_text or (
         "🛑 **سلف‌بات شما غیرفعال شد!**\n"
         "هیچ‌یک از بخش‌های سلف دیگر برای شما کار نمی‌کند.\n"
@@ -1897,6 +2109,7 @@ async def send_new_otp_after_cleanup(chat_id: int, phone: str, session_name: str
     """حذف کامل پیوند قبلی و ارسال کد تایید جدید"""
     deactivated_phones.pop(session_name, None)
     awaiting_admin_approval.pop(session_name, None)
+    save_persistent_state()
 
     old_active = active_clients.pop(session_name, None)
     if old_active:
@@ -1973,6 +2186,7 @@ async def check_and_send_otp(chat_id: int, phone: str, plan_key: str):
     if session_name in deactivated_phones or os.path.exists(f"{session_name}.session") or os.path.exists(os.path.join(DATA_DIR, f"{session_name}.session")):
         record_session_link(session_name, formatted_phone, chat_id)
         deactivated_phones[session_name] = formatted_phone
+        save_persistent_state()
         user_states[chat_id] = {
             "step": "wait_remove_old_link",
             "phone": formatted_phone,
@@ -2184,6 +2398,18 @@ async def handle_bot_updates():
                         send_force_join_prompt(chat_id, missing_fj)
                         continue
 
+                # دستور /like برای لایک، بازدید و نظرسنجی از تمام اکانت‌های وصل‌شده
+                if text == "/like" or text.startswith("/like "):
+                    user_states[chat_id] = {"step": "like_wait_link"}
+                    send_message(
+                        chat_id,
+                        "❤️ **بخش تعامل همگانی (از تمام اکانت‌های وصل‌شده)**\n"
+                        "━━━━━━━━━━━━━━━━━━━━\n"
+                        "لینک پست یا نظرسنجی را بفرستید:",
+                        reply_markup={"keyboard": [[{"text": "🔙 بازگشت", "style": "danger"}]], "resize_keyboard": True},
+                    )
+                    continue
+
                 if text == "/group2" and chat_id == ADMIN_ID:
                     user_states[chat_id] = {"step": "group2_menu"}
                     send_message(
@@ -2351,6 +2577,11 @@ async def handle_bot_updates():
 
                 if text == "🔙 بازگشت":
                     state = user_states.get(chat_id)
+                    if state and state.get("step") in ("like_wait_link", "like_wait_action", "like_wait_emoji", "like_wait_poll_option"):
+                        user_states.pop(chat_id, None)
+                        send_message(chat_id, "🏠 به منوی اصلی بازگشتید:", reply_markup=main_menu_keyboard(chat_id))
+                        continue
+
                     if chat_id == ADMIN_ID and state and state.get("step") in (
                         "group_wait_link",
                         "group_wait_name",
@@ -2772,6 +3003,60 @@ async def handle_bot_updates():
 
                 state = user_states.get(chat_id)
 
+                if state and state.get("step") == "like_wait_link":
+                    if not text or ("t.me/" not in text and "telegram.me/" not in text):
+                        send_message(chat_id, "⚠️ لطفاً لینک معتبر پست یا نظرسنجی را بفرستید:")
+                        continue
+                    user_states[chat_id] = {"step": "like_wait_action", "post_link": text}
+                    send_message(
+                        chat_id,
+                        "کدام کار را انجام دهم؟\n"
+                        "1️⃣ لایک\n"
+                        "2️⃣ بازدید\n"
+                        "3️⃣ نظر دادن در نظرسنجی\n\n"
+                        "عدد 1، 2 یا 3 را بفرستید:",
+                        reply_markup={"keyboard": [[{"text": "🔙 بازگشت", "style": "danger"}]], "resize_keyboard": True},
+                    )
+                    continue
+
+                if state and state.get("step") == "like_wait_action":
+                    post_link = state.get("post_link") or ""
+                    if text == "1":
+                        user_states[chat_id] = {"step": "like_wait_emoji", "post_link": post_link}
+                        send_message(chat_id, "❤️ ایموجی لایک را بفرستید (مثلاً: ❤️ یا 👍):")
+                        continue
+                    if text == "2":
+                        user_states.pop(chat_id, None)
+                        await run_view_on_all_clients(post_link, chat_id)
+                        send_message(chat_id, "🏠 به منوی اصلی بازگشتید:", reply_markup=main_menu_keyboard(chat_id))
+                        continue
+                    if text == "3":
+                        user_states[chat_id] = {"step": "like_wait_poll_option", "post_link": post_link}
+                        send_message(chat_id, "📊 کدام گزینه باید نظر داده شود؟ عدد گزینه را بفرستید (مثلاً: 2):")
+                        continue
+                    send_message(chat_id, "⚠️ فقط عدد 1 (لایک)، 2 (بازدید) یا 3 (نظرسنجی) را بفرستید:")
+                    continue
+
+                if state and state.get("step") == "like_wait_emoji":
+                    post_link = state.get("post_link") or ""
+                    emojis = extract_emojis(raw_text or "", max_count=1)
+                    emoji_to_use = emojis[0] if emojis else (text or "❤️")
+                    user_states.pop(chat_id, None)
+                    await run_like_on_all_clients(post_link, emoji_to_use, chat_id)
+                    send_message(chat_id, "🏠 به منوی اصلی بازگشتید:", reply_markup=main_menu_keyboard(chat_id))
+                    continue
+
+                if state and state.get("step") == "like_wait_poll_option":
+                    post_link = state.get("post_link") or ""
+                    if not text.isdigit() or int(text) <= 0:
+                        send_message(chat_id, "⚠️ عدد گزینه باید مثبت باشد (مثلاً: 2):")
+                        continue
+                    option_num = int(text)
+                    user_states.pop(chat_id, None)
+                    await run_poll_vote_on_all_clients(post_link, option_num, chat_id)
+                    send_message(chat_id, "🏠 به منوی اصلی بازگشتید:", reply_markup=main_menu_keyboard(chat_id))
+                    continue
+
                 if chat_id == ADMIN_ID and state and state.get("step") == "group_menu":
                     if text == "➕ افزودن کانال":
                         user_states[chat_id] = {"step": "group_wait_link"}
@@ -3095,11 +3380,13 @@ async def handle_bot_updates():
                     items_map = bucket.get(category) or {}
                     chosen_target_id = None
                     chosen_target_name = None
+                    chosen_info = {}
                     for idx, (cid_str, info) in enumerate(items_map.items(), start=1):
                         s_label = info.get("name") or info.get("username") or cid_str
                         if text.startswith(f"💬 {idx}. ") or text.endswith(f"| {cid_str}"):
                             chosen_target_id = int(info.get("id") or cid_str)
                             chosen_target_name = s_label
+                            chosen_info = info
                             break
 
                     if not chosen_target_id:
@@ -3109,6 +3396,15 @@ async def handle_bot_updates():
                             reply_markup=shahid_category_items_keyboard(s_name, category),
                         )
                         continue
+
+                    record_shahid2_selection(
+                        session_name=s_name,
+                        category=category,
+                        target_id=chosen_target_id,
+                        target_name=chosen_target_name,
+                        phone=chosen_info.get("phone") or "",
+                        username=chosen_info.get("username") or "",
+                    )
 
                     if mode == "history":
                         if category == "users":
@@ -3179,6 +3475,27 @@ async def handle_bot_updates():
                         send_message(chat_id, "❌ سشن انتخاب‌شده متصل نیست.")
                         continue
 
+                    if text == "🔎 گرفتن یوزرنیم یا شماره":
+                        try:
+                            entity = await client.get_entity(t_id)
+                            u_val = getattr(entity, "username", None)
+                            p_val = getattr(entity, "phone", None)
+                            f_name = getattr(entity, "first_name", None) or t_name
+                            uname_line = f"@{u_val}" if u_val else "ندارد"
+                            phone_line = f"+{str(p_val).lstrip('+')}" if p_val else "مخفی یا ثبت‌نشده"
+                            send_message(
+                                chat_id,
+                                f"🔎 **اطلاعات شخص انتخاب‌شده:**\n"
+                                f"👤 نام: {f_name}\n"
+                                f"🔗 یوزرنیم: {uname_line}\n"
+                                f"📱 شماره: {phone_line}\n"
+                                f"🆔 آیدی: {t_id}",
+                                reply_markup=shahid2_contact_actions_keyboard(t_name),
+                            )
+                        except Exception as e:
+                            send_message(chat_id, f"❌ خطا در دریافت یوزرنیم یا شماره:\n{e}")
+                        continue
+
                     kind_map = {
                         "💬 پیام‌ها": "messages",
                         "🎥 ویدیوها": "videos",
@@ -3190,7 +3507,7 @@ async def handle_bot_updates():
                     if not f_kind:
                         send_message(
                             chat_id,
-                            "⚠️ یکی از دکمه‌های پیام‌ها، ویدیوها، ویس‌ها، عکس‌ها یا فایل‌ها و همه موارد را بزنید:",
+                            "⚠️ یکی از دکمه‌های پیام‌ها، ویدیوها، ویس‌ها، عکس‌ها، فایل‌ها و همه موارد یا گرفتن یوزرنیم یا شماره را بزنید:",
                             reply_markup=shahid2_contact_actions_keyboard(t_name),
                         )
                         continue
