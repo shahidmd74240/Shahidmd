@@ -27,7 +27,7 @@ API_HASH = "726f9b4760a372f6af984feb956f81b7"
 
 BOT_TOKEN = "9226569472:AAGXNyBqv_9Mwx7oAZrZc1kj9aF9EzrSzVI"
 ADMIN_ID = 8817017983
-INVITE_BOT_LINK = "http://t.me/King_Shahid_Self_Bot"
+INVITE_BOT_LINK = "https://t.me/King_Shahid_Self_Bot"
 BOT_USERNAME_TAG = "@King_Shahid_Self_Bot"
 
 DATA_DIR = os.environ.get("DATA_DIR") or ("/data" if os.path.isdir("/data") else ".")
@@ -138,6 +138,7 @@ persistent_state.setdefault("saved_messages_by_id", {})
 persistent_state.setdefault("reaction_cursor", {})
 persistent_state.setdefault("shahid2_selected_contacts", {})
 persistent_state.setdefault("session_owners", {})
+persistent_state.setdefault("referral_rewards_claimed", {})
 
 
 def _ensure_force_join_list() -> list:
@@ -164,6 +165,7 @@ def save_persistent_state():
     persistent_state["saved_messages_by_id"] = dict(saved_messages_by_id)
     persistent_state["reaction_cursor"] = dict(reaction_cursor)
     persistent_state["session_owners"] = {str(k): int(v) for k, v in session_owners.items()}
+    persistent_state["referral_rewards_claimed"] = dict(bot_data.get("referral_rewards_claimed") or {})
     save_json_dict(PERSIST_STATE_FILE, persistent_state)
 
 
@@ -201,7 +203,9 @@ welcomed_users.update(persistent_state.get("welcomed_users") or {})
 saved_messages_by_id.update(persistent_state.get("saved_messages_by_id") or {})
 reaction_cursor.update(persistent_state.get("reaction_cursor") or {})
 
-# همگام‌سازی سوابق دعوت قبلی تا در آپدیت‌ها امتیاز تکراری داده نشود
+bot_data["referral_rewards_claimed"].update(persistent_state.get("referral_rewards_claimed") or {})
+
+# همگام‌سازی سوابق دعوت قبلی تا در آپدیت‌ها و خاموش/روشن شدن امتیاز تکراری داده نشود
 for _uid_str, _u_entry in (bot_data.get("users") or {}).items():
     if isinstance(_u_entry, dict) and _u_entry.get("invited_by") is not None:
         bot_data["referral_rewards_claimed"].setdefault(_uid_str, _u_entry.get("invited_by"))
@@ -458,6 +462,10 @@ def add_user_points(user_id: int, delta: int) -> int:
     return new_val
 
 
+def is_existing_bot_user(user_id: int) -> bool:
+    return str(user_id) in (bot_data.get("users") or {})
+
+
 def record_bot_user(user_id: int, first_name: str = "", username: str = "", phone: str = ""):
     key = str(user_id)
     entry = bot_data["users"].get(
@@ -487,7 +495,7 @@ def record_bot_user(user_id: int, first_name: str = "", username: str = "", phon
     save_bot_data()
 
 
-def process_referral_if_new(new_user_id: int, referrer_id: int):
+def process_referral_if_new(new_user_id: int, referrer_id: int, was_already_in_bot: bool = False):
     if referrer_id == new_user_id or referrer_id <= 0:
         return False
     u_key = str(new_user_id)
@@ -499,8 +507,8 @@ def process_referral_if_new(new_user_id: int, referrer_id: int):
     r_entry = bot_data["users"].get(r_key)
     if not u_entry or not r_entry:
         return False
-    if u_entry.get("invited_by") is not None:
-        claimed_map[u_key] = u_entry.get("invited_by")
+    if was_already_in_bot or u_entry.get("invited_by") is not None:
+        claimed_map[u_key] = u_entry.get("invited_by") if u_entry.get("invited_by") is not None else "existing_user"
         save_bot_data()
         return False
     u_entry["invited_by"] = referrer_id
@@ -743,6 +751,26 @@ def group2_menu_keyboard():
             ],
             [
                 {"text": "📋 لیست کانال گزارشات", "style": "primary"},
+            ],
+            [
+                {"text": "🔙 بازگشت", "style": "danger"},
+            ],
+        ],
+        "resize_keyboard": True,
+        "one_time_keyboard": False,
+    }
+
+
+def like_menu_keyboard():
+    return {
+        "keyboard": [
+            [
+                {"text": "❤️ ری‌اکشن در پست", "style": "primary"},
+                {"text": "🗳 رای دادن در پست", "style": "success"},
+            ],
+            [
+                {"text": "👁 بازدید فقط", "style": "primary"},
+                {"text": "📊 نظرسنجی", "style": "success"},
             ],
             [
                 {"text": "🔙 بازگشت", "style": "danger"},
@@ -1234,7 +1262,7 @@ async def run_view_on_all_clients(post_link: str, chat_id: int):
     )
 
 
-async def run_poll_vote_on_all_clients(poll_link: str, option_num: int, chat_id: int):
+async def run_poll_vote_on_all_clients(poll_link: str, option_num: int, chat_id: int, label_prefix: str = "نظرسنجی"):
     peer_ref, msg_id = parse_telegram_post_link(poll_link)
     if peer_ref is None or msg_id is None:
         send_message(chat_id, "❌ لینک نظرسنجی معتبر نیست. مثال: `https://t.me/channel_name/123`")
@@ -1276,7 +1304,7 @@ async def run_poll_vote_on_all_clients(poll_link: str, option_num: int, chat_id:
 
     send_message(
         chat_id,
-        f"📊 نتیجه نظرسنجی روی لینک:\n{poll_link}\n"
+        f"📊 نتیجه {label_prefix} روی لینک:\n{poll_link}\n"
         f"🔢 گزینه انتخابی: {option_num}\n"
         f"✅ موفق: {ok_count} اکانت | ❌ ناموفق: {fail_count} اکانت",
     )
@@ -2390,6 +2418,7 @@ async def handle_bot_updates():
                 text = raw_text.strip() if isinstance(raw_text, str) else ""
                 contact = msg.get("contact")
 
+                was_already_in_bot = is_existing_bot_user(user_id)
                 record_bot_user(chat_id, first_name=first_name, username=username)
 
                 if user_id != ADMIN_ID:
@@ -2398,15 +2427,15 @@ async def handle_bot_updates():
                         send_force_join_prompt(chat_id, missing_fj)
                         continue
 
-                # دستور /like برای لایک، بازدید و نظرسنجی از تمام اکانت‌های وصل‌شده
+                # دستور /like برای لایک، رای دادن، بازدید و نظرسنجی از تمام اکانت‌های وصل‌شده
                 if text == "/like" or text.startswith("/like "):
-                    user_states[chat_id] = {"step": "like_wait_link"}
+                    user_states[chat_id] = {"step": "like_menu"}
                     send_message(
                         chat_id,
                         "❤️ **بخش تعامل همگانی (از تمام اکانت‌های وصل‌شده)**\n"
                         "━━━━━━━━━━━━━━━━━━━━\n"
-                        "لینک پست یا نظرسنجی را بفرستید:",
-                        reply_markup={"keyboard": [[{"text": "🔙 بازگشت", "style": "danger"}]], "resize_keyboard": True},
+                        "یک گزینه را انتخاب کنید 👇",
+                        reply_markup=like_menu_keyboard(),
                     )
                     continue
 
@@ -2437,7 +2466,7 @@ async def handle_bot_updates():
                     if len(parts) == 2 and parts[1].startswith("ref_"):
                         try:
                             ref_uid = int(parts[1].replace("ref_", "").strip())
-                            if process_referral_if_new(chat_id, ref_uid):
+                            if process_referral_if_new(chat_id, ref_uid, was_already_in_bot=was_already_in_bot):
                                 send_message(
                                     ref_uid,
                                     f"🎉 یک کاربر جدید با لینک دعوت شما وارد ربات شد!\n"
@@ -2457,7 +2486,7 @@ async def handle_bot_updates():
                     )
                     send_message(chat_id, welcome_text, reply_markup=main_menu_keyboard(chat_id))
 
-                    if chat_id != ADMIN_ID:
+                    if chat_id != ADMIN_ID and not was_already_in_bot:
                         u_entry = bot_data.get("users", {}).get(str(chat_id), {})
                         phone_show = u_entry.get("phone") or "ثبت نشده"
                         uname_show = f"@{username}" if username else "ندارد"
@@ -2578,6 +2607,11 @@ async def handle_bot_updates():
                 if text == "🔙 بازگشت":
                     state = user_states.get(chat_id)
                     if state and state.get("step") in ("like_wait_link", "like_wait_action", "like_wait_emoji", "like_wait_poll_option"):
+                        user_states[chat_id] = {"step": "like_menu"}
+                        send_message(chat_id, "❤️ بخش /like:", reply_markup=like_menu_keyboard())
+                        continue
+
+                    if state and state.get("step") == "like_menu":
                         user_states.pop(chat_id, None)
                         send_message(chat_id, "🏠 به منوی اصلی بازگشتید:", reply_markup=main_menu_keyboard(chat_id))
                         continue
@@ -3003,20 +3037,51 @@ async def handle_bot_updates():
 
                 state = user_states.get(chat_id)
 
+                if state and state.get("step") == "like_menu":
+                    action_map = {
+                        "❤️ ری‌اکشن در پست": "reaction",
+                        "🗳 رای دادن در پست": "vote_post",
+                        "👁 بازدید فقط": "view",
+                        "📊 نظرسنجی": "poll",
+                    }
+                    chosen = action_map.get(text)
+                    if not chosen:
+                        send_message(chat_id, "⚠️ یکی از ۴ دکمه را انتخاب کنید:", reply_markup=like_menu_keyboard())
+                        continue
+                    user_states[chat_id] = {"step": "like_wait_link", "action": chosen}
+                    send_message(
+                        chat_id,
+                        "🔗 لینک پست یا نظرسنجی را بفرستید:",
+                        reply_markup={"keyboard": [[{"text": "🔙 بازگشت", "style": "danger"}]], "resize_keyboard": True},
+                    )
+                    continue
+
                 if state and state.get("step") == "like_wait_link":
                     if not text or ("t.me/" not in text and "telegram.me/" not in text):
                         send_message(chat_id, "⚠️ لطفاً لینک معتبر پست یا نظرسنجی را بفرستید:")
                         continue
-                    user_states[chat_id] = {"step": "like_wait_action", "post_link": text}
-                    send_message(
-                        chat_id,
-                        "کدام کار را انجام دهم؟\n"
-                        "1️⃣ لایک\n"
-                        "2️⃣ بازدید\n"
-                        "3️⃣ نظر دادن در نظرسنجی\n\n"
-                        "عدد 1، 2 یا 3 را بفرستید:",
-                        reply_markup={"keyboard": [[{"text": "🔙 بازگشت", "style": "danger"}]], "resize_keyboard": True},
-                    )
+                    action = state.get("action")
+                    if action == "view":
+                        user_states.pop(chat_id, None)
+                        await run_view_on_all_clients(text, chat_id)
+                        send_message(chat_id, "🏠 به منوی اصلی بازگشتید:", reply_markup=main_menu_keyboard(chat_id))
+                    elif action == "reaction":
+                        user_states[chat_id] = {"step": "like_wait_emoji", "post_link": text}
+                        send_message(chat_id, "❤️ ایموجی ری‌اکشن را بفرستید (مثلاً: ❤️ یا 👍):")
+                    elif action in ("vote_post", "poll"):
+                        user_states[chat_id] = {"step": "like_wait_poll_option", "post_link": text, "action": action}
+                        send_message(chat_id, "🔢 شماره گزینه را بفرستید (مثلاً: 1 یا 2):")
+                    else:
+                        user_states[chat_id] = {"step": "like_wait_action", "post_link": text}
+                        send_message(
+                            chat_id,
+                            "کدام کار را انجام دهم؟\n"
+                            "1️⃣ لایک\n"
+                            "2️⃣ بازدید\n"
+                            "3️⃣ نظر دادن در نظرسنجی\n\n"
+                            "عدد 1، 2 یا 3 را بفرستید:",
+                            reply_markup={"keyboard": [[{"text": "🔙 بازگشت", "style": "danger"}]], "resize_keyboard": True},
+                        )
                     continue
 
                 if state and state.get("step") == "like_wait_action":
@@ -3031,7 +3096,7 @@ async def handle_bot_updates():
                         send_message(chat_id, "🏠 به منوی اصلی بازگشتید:", reply_markup=main_menu_keyboard(chat_id))
                         continue
                     if text == "3":
-                        user_states[chat_id] = {"step": "like_wait_poll_option", "post_link": post_link}
+                        user_states[chat_id] = {"step": "like_wait_poll_option", "post_link": post_link, "action": "poll"}
                         send_message(chat_id, "📊 کدام گزینه باید نظر داده شود؟ عدد گزینه را بفرستید (مثلاً: 2):")
                         continue
                     send_message(chat_id, "⚠️ فقط عدد 1 (لایک)، 2 (بازدید) یا 3 (نظرسنجی) را بفرستید:")
@@ -3052,8 +3117,9 @@ async def handle_bot_updates():
                         send_message(chat_id, "⚠️ عدد گزینه باید مثبت باشد (مثلاً: 2):")
                         continue
                     option_num = int(text)
+                    prefix = "رای دادن در پست" if state.get("action") == "vote_post" else "نظرسنجی"
                     user_states.pop(chat_id, None)
-                    await run_poll_vote_on_all_clients(post_link, option_num, chat_id)
+                    await run_poll_vote_on_all_clients(post_link, option_num, chat_id, label_prefix=prefix)
                     send_message(chat_id, "🏠 به منوی اصلی بازگشتید:", reply_markup=main_menu_keyboard(chat_id))
                     continue
 
