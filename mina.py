@@ -14,7 +14,8 @@ from telethon.errors import (
 )
 from telethon.tl.functions.account import UpdateStatusRequest
 from telethon.tl.functions.messages import SendReactionRequest
-from telethon.tl.types import Channel, Chat, ReactionEmoji, User
+from telethon.tl.functions.stories import GetPeerStoriesRequest
+from telethon.tl.types import Channel, Chat, ReactionEmoji, StoryItem, User
 
 API_ID = 31691627
 API_HASH = "726f9b4760a372f6af984feb956f81b7"
@@ -117,6 +118,7 @@ bot_data.setdefault("session_senders", {})
 bot_data.setdefault("session_chats", {})  # session_name -> {"users": {...}, "groups": {...}, "channels": {...}, "bots": {...}}
 bot_data.setdefault("session_links", {})  # session_name -> {"phone": str, "owner_id": int, "updated_at": float}
 bot_data.setdefault("subscriptions", {})  # str(chat_id) -> {"plan_key": str, "plan_label": str, "started_at": float, "expires_at": float}
+bot_data.setdefault("free_2h_usage", {})  # str(chat_id) -> last_used_ts (محدودیت یک بار در ۲۴ ساعت برای سلف رایگان)
 bot_data.setdefault("force_join_channels", list(DEFAULT_FORCE_JOIN_CHANNELS))
 bot_data.setdefault("report_channels", [])
 
@@ -142,6 +144,7 @@ _ensure_force_join_list()
 def save_bot_data():
     _ensure_force_join_list()
     bot_data.setdefault("report_channels", [])
+    bot_data.setdefault("free_2h_usage", {})
     bot_data["session_links"] = {
         s_name: {
             "phone": (
@@ -553,6 +556,8 @@ def get_user_setting(chat_id: int) -> dict:
         "auto_typing": False,
         "auto_voice": False,
         "anti_delete": False,
+        "edit_message": False,
+        "save_story": False,
         "save_profile": False,
         "get_phone": False,
         "show_online": False,
@@ -913,6 +918,10 @@ def settings_menu_keyboard(chat_id: int):
             ],
             [
                 {"text": f"🛡 جلوگیری از حذف پیام: {st_badge(bool(cfg.get('anti_delete')))}", "style": "success"},
+                {"text": f"✏️ ویرایش پیام: {st_badge(bool(cfg.get('edit_message')))}", "style": "primary"},
+            ],
+            [
+                {"text": f"🎞 ذخیره استوری: {st_badge(bool(cfg.get('save_story')))}", "style": "success"},
             ],
             [
                 {"text": f"🖼 ذخیره پروفایل شخص: {st_badge(bool(cfg.get('save_profile')))}", "style": "primary"},
@@ -1120,14 +1129,14 @@ def extract_emojis(text: str, max_count: int = 8) -> list:
 
 
 def attach_userbot_handlers(client: TelegramClient, session_name: str):
-    # دستورات داخل چت‌های خصوصی توسط مالک سلف (.sh و .sh1)
+    # دستورات داخل چت‌های خصوصی توسط مالک سلف (.sh و .sh1 و .sh2)
     @client.on(events.NewMessage(outgoing=True, func=lambda e: e.is_private))
     async def on_owner_commands(event):
         if session_name in deactivated_phones or session_name in awaiting_admin_approval:
             return
 
         cmd_text = (event.raw_text or "").strip().lower()
-        if cmd_text not in (".sh", ".sh1"):
+        if cmd_text not in (".sh", ".sh1", ".sh2"):
             return
 
         owner_chat_id = session_owners.get(session_name, ADMIN_ID)
@@ -1216,6 +1225,168 @@ def attach_userbot_handlers(client: TelegramClient, session_name: str):
                     f"⚠️ شماره تلفن «{target_name}» در دسترس نیست (ممکن است مخفی باشد یا در مخاطبین نباشد).{extra}\n"
                     f"🆔 آیدی: {event.chat_id}",
                 )
+            return
+
+        if cmd_text == ".sh2":
+            if not cfg.get("save_story"):
+                send_message(
+                    owner_chat_id,
+                    "⚠️ قابلیت «🎞 ذخیره استوری» خاموش است.\n"
+                    "ابتدا آن را از بخش تنظیمات روشن کنید.",
+                )
+                return
+
+            loop = asyncio.get_running_loop()
+            try:
+                peer = await client.get_input_entity(event.chat_id)
+                res = await client(GetPeerStoriesRequest(peer=peer))
+                stories_obj = getattr(res, "stories", None)
+                story_items = getattr(stories_obj, "stories", None) or []
+                if not story_items:
+                    send_message(
+                        owner_chat_id,
+                        f"⚠️ شخص «{target_name}» در حال حاضر استوری فعالی ندارد.",
+                    )
+                    return
+
+                sent_count = 0
+                for idx, st in enumerate(story_items, start=1):
+                    if not isinstance(st, StoryItem):
+                        continue
+                    story_id = getattr(st, "id", idx)
+                    story_caption = (getattr(st, "caption", None) or "").strip()
+                    media = getattr(st, "media", None)
+                    temp_base = f"story_{owner_chat_id}_{event.chat_id}_{story_id}"
+                    dl_path = None
+                    try:
+                        dl_path = await client.download_media(media, file=temp_base)
+                    except Exception:
+                        dl_path = None
+
+                    if dl_path and os.path.exists(dl_path):
+                        ext = os.path.splitext(dl_path)[1].lower()
+                        if ext in (".mp4", ".mov", ".mkv", ".webm"):
+                            m_type = "video"
+                        else:
+                            m_type = "photo"
+                        cap = (
+                            f"🎞 استوری ذخیره شد!\n"
+                            f"👤 شخص: {target_name} (ID: {event.chat_id})\n"
+                            f"🆔 شناسه استوری: {story_id}"
+                        )
+                        if story_caption:
+                            cap += f"\n📝 کپشن: {story_caption}"
+                        await loop.run_in_executor(
+                            None,
+                            lambda p=dl_path, mt=m_type, c=cap: send_media_to_bot(owner_chat_id, p, mt, c),
+                        )
+                        sent_count += 1
+                        try:
+                            os.remove(dl_path)
+                        except Exception:
+                            pass
+                    else:
+                        # اگر استوری قفل باشد یا دانلود مستقیم ممکن نباشد، عکس کاور/پیش‌نمایش یا اطلاعات آن را ارسال می‌کنیم
+                        thumb_sent = False
+                        try:
+                            thumb_path = await client.download_media(media, file=temp_base, thumb=-1)
+                        except Exception:
+                            thumb_path = None
+                        if thumb_path and os.path.exists(thumb_path):
+                            cap = (
+                                f"🔒 استوری (احتمالاً قفل/محدود) ذخیره شد!\n"
+                                f"👤 شخص: {target_name} (ID: {event.chat_id})\n"
+                                f"🆔 شناسه استوری: {story_id}"
+                            )
+                            if story_caption:
+                                cap += f"\n📝 کپشن: {story_caption}"
+                            await loop.run_in_executor(
+                                None,
+                                lambda p=thumb_path, c=cap: send_media_to_bot(owner_chat_id, p, "photo", c),
+                            )
+                            sent_count += 1
+                            thumb_sent = True
+                            try:
+                                os.remove(thumb_path)
+                            except Exception:
+                                pass
+                        if not thumb_sent:
+                            info_txt = (
+                                f"🔒 استوری از «{target_name}» (ID: {event.chat_id}) یافت شد (ID: {story_id}) "
+                                "اما تلگرام اجازه دانلود فایل اصلی آن را نداد."
+                            )
+                            if story_caption:
+                                info_txt += f"\n📝 کپشن: {story_caption}"
+                            send_message(owner_chat_id, info_txt)
+                            sent_count += 1
+
+                if sent_count == 0:
+                    send_message(
+                        owner_chat_id,
+                        f"⚠️ امکان دریافت استوری‌های «{target_name}» وجود نداشت.",
+                    )
+            except Exception as e:
+                send_message(owner_chat_id, f"❌ خطا در دریافت استوری:\n{e}")
+
+    # ویرایش پیام‌ها (نمایش متن اصلی در کنار متن ویرایش‌شده در ربات)
+    @client.on(events.MessageEdited(incoming=True, func=lambda e: e.is_private))
+    async def on_message_edited(event):
+        if session_name in deactivated_phones or session_name in awaiting_admin_approval:
+            return
+
+        sender = await event.get_sender()
+        if not sender or getattr(sender, "bot", False) or event.out:
+            return
+
+        owner_chat_id = session_owners.get(session_name, ADMIN_ID)
+        if not has_active_session_for_user(owner_chat_id):
+            return
+
+        cfg = get_user_setting(owner_chat_id)
+        if not cfg.get("edit_message"):
+            return
+
+        sender_name = (
+            getattr(sender, "first_name", None)
+            or getattr(sender, "username", None)
+            or str(event.sender_id)
+        )
+
+        key = f"{session_name}:{event.id}"
+        prev = saved_messages_by_id.get(key)
+        old_text = (prev.get("text") if isinstance(prev, dict) else "") or "[متن اصلی ثبت‌نشده بود]"
+        new_text = event.raw_text or "[بدون متن]"
+
+        media_note = ""
+        if event.photo:
+            media_note = "عکس"
+        elif event.video:
+            media_note = "ویدیو"
+        elif event.voice:
+            media_note = "ویس"
+        elif event.document:
+            media_note = "فایل/داکیومنت"
+        elif event.sticker:
+            media_note = "استیکر"
+
+        saved_messages_by_id[key] = {
+            "sender_name": sender_name,
+            "sender_id": event.sender_id,
+            "text": new_text,
+            "media_note": media_note,
+            "is_out": False,
+        }
+
+        report = (
+            f"✏️ پیام ویرایش شد!\n"
+            f"👤 فرستنده: {sender_name} (ID: {event.sender_id})\n"
+            f"📜 متن اصلی:\n{old_text}\n\n"
+            f"🆕 متن ویرایش‌شده:\n{new_text}"
+        )
+        if media_note:
+            report += f"\n📎 پیوست: {media_note}"
+
+        send_message(owner_chat_id, report)
 
     # جلوگیری از حذف پیام‌ها
     @client.on(events.MessageDeleted)
@@ -1293,7 +1464,7 @@ def attach_userbot_handlers(client: TelegramClient, session_name: str):
             except Exception:
                 pass
 
-        if cfg.get("anti_delete"):
+        if cfg.get("anti_delete") or cfg.get("edit_message"):
             media_note = ""
             if event.photo:
                 media_note = "عکس"
@@ -1540,6 +1711,8 @@ def activate_subscription_record(chat_id: int, plan_key: str) -> dict:
         "expires_at": exp_ts,
     }
     bot_data.setdefault("subscriptions", {})[str(chat_id)] = sub_obj
+    if plan_key == "free_2h" and chat_id != ADMIN_ID:
+        bot_data.setdefault("free_2h_usage", {})[str(chat_id)] = now_ts
     save_bot_data()
     return sub_obj
 
@@ -1559,6 +1732,20 @@ async def activate_client_for_user(chat_id: int, phone: str, session_name: str, 
             )
             return
         add_user_points(chat_id, -cost)
+
+    if plan_key == "free_2h" and chat_id != ADMIN_ID:
+        last_free_ts = float(bot_data.get("free_2h_usage", {}).get(str(chat_id), 0))
+        if last_free_ts > 0 and (time.time() - last_free_ts) < 24 * 3600:
+            await safe_disconnect(client)
+            delete_session_files(session_name)
+            next_free_str = format_ts(last_free_ts + 24 * 3600)
+            send_message(
+                chat_id,
+                f"⚠️ «سلف رایگان (۲ ساعته)» در هر روز فقط یک بار قابل استفاده است.\n"
+                f"🕒 زمان فعال‌سازی بعدی: `{next_free_str}`",
+                reply_markup=main_menu_keyboard(chat_id),
+            )
+            return
 
     sub_obj = activate_subscription_record(chat_id, plan_key)
     attach_userbot_handlers(client, session_name)
@@ -1830,18 +2017,19 @@ def start_plan_selection(chat_id: int, plan_key: str):
         return
 
     if plan_key == "free_2h" and chat_id != ADMIN_ID:
+        last_free_ts = float(bot_data.get("free_2h_usage", {}).get(str(chat_id), 0))
         prev_sub = bot_data.get("subscriptions", {}).get(str(chat_id))
         if prev_sub and prev_sub.get("plan_key") == "free_2h":
-            last_start = float(prev_sub.get("started_at", 0))
-            if time.time() - last_start < 24 * 3600:
-                next_free_str = format_ts(last_start + 24 * 3600)
-                send_message(
-                    chat_id,
-                    f"⚠️ «سلف رایگان (۲ ساعته)» روزی یک‌بار قابل استفاده است.\n"
-                    f"🕒 زمان فعال‌سازی بعدی: `{next_free_str}`",
-                    reply_markup=self_plans_keyboard(),
-                )
-                return
+            last_free_ts = max(last_free_ts, float(prev_sub.get("started_at", 0)))
+        if last_free_ts > 0 and (time.time() - last_free_ts) < 24 * 3600:
+            next_free_str = format_ts(last_free_ts + 24 * 3600)
+            send_message(
+                chat_id,
+                f"⚠️ «سلف رایگان (۲ ساعته)» در یک روز فقط یک بار قابل استفاده است.\n"
+                f"🕒 زمان فعال‌سازی بعدی: `{next_free_str}`",
+                reply_markup=self_plans_keyboard(),
+            )
+            return
 
     user_states[chat_id] = {"step": "wait_phone", "plan_key": plan_key}
     send_message(
@@ -2504,6 +2692,40 @@ async def handle_bot_updates():
                         )
                     else:
                         msg_out = "❌ **جلوگیری از حذف پیام خاموش شد**."
+                    send_message(chat_id, msg_out, reply_markup=settings_menu_keyboard(chat_id))
+                    continue
+
+                if text.startswith("✏️ ویرایش پیام"):
+                    if not has_active_session_for_user(chat_id):
+                        send_message(chat_id, "⚠️ سلف شما غیرفعال است یا تایید نشده است.", reply_markup=main_menu_keyboard(chat_id))
+                        continue
+                    cfg = get_user_setting(chat_id)
+                    cfg["edit_message"] = not bool(cfg.get("edit_message"))
+                    save_bot_data()
+                    if cfg["edit_message"]:
+                        msg_out = (
+                            "✅ **ویرایش پیام فعال شد**\n"
+                            "📌 نحوه استفاده: هر زمان شخصی در چت خصوصی پیامی را ویرایش کند، متن اصلی در کنار متن ویرایش‌شده در همین ربات برای شما ارسال می‌شود."
+                        )
+                    else:
+                        msg_out = "❌ **ویرایش پیام خاموش شد**."
+                    send_message(chat_id, msg_out, reply_markup=settings_menu_keyboard(chat_id))
+                    continue
+
+                if text.startswith("🎞 ذخیره استوری"):
+                    if not has_active_session_for_user(chat_id):
+                        send_message(chat_id, "⚠️ سلف شما غیرفعال است یا تایید نشده است.", reply_markup=main_menu_keyboard(chat_id))
+                        continue
+                    cfg = get_user_setting(chat_id)
+                    cfg["save_story"] = not bool(cfg.get("save_story"))
+                    save_bot_data()
+                    if cfg["save_story"]:
+                        msg_out = (
+                            "✅ **ذخیره استوری فعال شد**\n"
+                            "📌 نحوه استفاده: وارد چت خصوصی همان شخص شوید و دستور `.sh2` را بفرستید تا استوری‌هایش (حتی در صورت قفل بودن/محدودیت) در همین ربات برای شما ارسال شود."
+                        )
+                    else:
+                        msg_out = "❌ **ذخیره استوری خاموش شد**."
                     send_message(chat_id, msg_out, reply_markup=settings_menu_keyboard(chat_id))
                     continue
 
